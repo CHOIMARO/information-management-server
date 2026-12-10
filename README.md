@@ -59,8 +59,8 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 
 | 분류 | 사용 기술 |
 |---|---|
-| 언어·런타임 | Kotlin 2.3, Java 21 (Gradle toolchain이 JDK를 자동으로 받는다) |
-| 프레임워크 | Spring Boot 4.1 (Web MVC, Data JPA, Security, Validation) |
+| 언어·런타임 | Kotlin 2.4, Java 21 (Gradle toolchain이 JDK를 자동으로 받는다) |
+| 프레임워크 | Spring Boot 4.2 (Web MVC, Data JPA, Security, Validation) |
 | DB | PostgreSQL 17, Flyway (스키마 버전 관리) |
 | 조회 | Spring Data JPA, Kotlin JDSL 3.8 (조건 조합 검색) |
 | 인증 | JJWT 0.13 (JWT 발급·검증), SNS 공개키(JWKS) 서명 검증 |

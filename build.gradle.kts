@@ -1,8 +1,8 @@
 plugins {
-	kotlin("jvm") version "2.3.21"
-	kotlin("plugin.spring") version "2.3.21"
-	kotlin("plugin.jpa") version "2.3.21"
-	id("org.springframework.boot") version "4.1.1"
+	kotlin("jvm") version "2.4.21"
+	kotlin("plugin.spring") version "2.4.21"
+	kotlin("plugin.jpa") version "2.4.21"
+	id("org.springframework.boot") version "4.2.0"
 	id("io.spring.dependency-management") version "1.1.7"
 }
 
@@ -62,7 +62,7 @@ kotlin {
 	compilerOptions {
 		// -Xemit-jvm-type-annotations: List<@Size(...) String> 같은 타입 인자 위 어노테이션을
 		// 바이트코드에 남긴다. 없으면 Bean Validation이 컨테이너 요소 검증을 못 본다.
-		freeCompilerArgs.addAll("-Xjsr305=strict", "-Xannotation-default-target=param-property", "-Xemit-jvm-type-annotations")
+		freeCompilerArgs.addAll("-Xjsr305=strict", "-Xemit-jvm-type-annotations")
 	}
 }
 

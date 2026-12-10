@@ -10,7 +10,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 
 ## 기술 스택
 
-- Kotlin 2.3 / Spring Boot 4.1 / Java 21 toolchain (foojay resolver가 JDK 자동 프로비저닝)
+- Kotlin 2.4 / Spring Boot 4.2 / Java 21 toolchain (foojay resolver가 JDK 자동 프로비저닝)
 - 빌드: `./gradlew build`, 실행: `./gradlew bootRun`
   (실행에는 환경변수 `JWT_SECRET`(32바이트 이상)이 필수. 기본값이 없어 빠지면 서버가 시작하지 않는다. 테스트는 test용 properties의 키를 쓴다)
 - DB: PostgreSQL 17. 로컬 개발은 `docker compose up -d db`(루트 compose.yaml, localhost:5432),
