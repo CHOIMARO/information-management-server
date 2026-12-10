@@ -66,7 +66,7 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 | 인증 | JJWT 0.13 (JWT 발급·검증), SNS 공개키(JWKS) 서명 검증 |
 | 외부 연동 | Typecast TTS, AWS S3 (AWS SDK v2) |
 | API 문서 | springdoc-openapi 3.2 (Swagger UI) |
-| 테스트 | JUnit 5, Testcontainers(PostgreSQL), MockMvc, mockito-kotlin |
+| 테스트 | JUnit 6, Testcontainers(PostgreSQL), MockMvc, mockito-kotlin |
 | 빌드·배포 | Gradle 9.7, Docker, GitHub Actions, GHCR, AWS EC2·RDS·SSM |
 
 ## 빠른 시작
