@@ -50,8 +50,9 @@ dependencies {
 	runtimeOnly("org.postgresql:postgresql")
 	testImplementation("org.springframework.boot:spring-boot-starter-test")
 	// 테스트가 진짜 PostgreSQL 컨테이너를 자동으로 띄워 사용한다 (운영과 같은 DB로 테스트)
-	// Boot 4는 Testcontainers 버전을 관리 목록에 두지 않아 버전을 직접 명시한다
-	testImplementation("org.testcontainers:postgresql:1.21.3")
+	// Testcontainers 2.x는 모듈 이름에 testcontainers- 접두사가 붙는다 (옛 이름 postgresql은 1.21.x에서 멈춤).
+	// 버전은 Spring Boot가 관리하므로 적지 않는다 → 코어와 모듈이 항상 같은 버전으로 맞춰진다
+	testImplementation("org.testcontainers:testcontainers-postgresql")
 	testImplementation("org.springframework.boot:spring-boot-webmvc-test")
 	testImplementation("org.mockito.kotlin:mockito-kotlin:6.3.0")
 	testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
