@@ -1,2 +1,400 @@
 # information-management-server
-서버 구조 이해를 위한 개발
+
+magic-editor 앱(Compose Multiplatform, Android·iOS)의 백엔드 서버다.
+Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프로젝트로 시작했다.
+
+주요 기능은 SNS 로그인과 AI 더빙(텍스트를 음성으로 합성)이다.
+메모 기능은 초기 학습용이며 제거할 예정이다.
+
+## 목차
+
+1. [주요 기능](#주요-기능)
+2. [기술 스택](#기술-스택)
+3. [빠른 시작](#빠른-시작)
+4. [환경변수](#환경변수)
+5. [API 개요](#api-개요)
+6. [아키텍처](#아키텍처)
+7. [핵심 설계](#핵심-설계)
+8. [DB 마이그레이션](#db-마이그레이션)
+9. [테스트](#테스트)
+10. [CI와 배포](#ci와-배포)
+11. [문서](#문서)
+12. [남은 작업](#남은-작업)
+
+## 주요 기능
+
+### 인증
+
+- 로그인 수단은 SNS(카카오·구글·Apple)뿐이다. 이메일 가입·로그인은 없다.
+- 첫 SNS 로그인이 곧 가입이다 (find-or-create).
+- 서버는 access 토큰(JWT, 1시간)과 refresh 토큰(30일)을 발급한다.
+- 재발급할 때마다 refresh 토큰을 새 값으로 바꾼다 (refresh 토큰 교체).
+- 교체된 refresh 토큰이 유예 시간(1분) 뒤에 다시 오면 그 로그인의 토큰을 모두 무효화한다.
+
+### 회원
+
+- 내 정보 조회, 프로필(이름) 수정, 탈퇴를 제공한다.
+- 회원(`Member`)과 로그인 수단(`AuthCredential`)은 1:N으로 분리되어 있다.
+- 같은 이메일이라도 로그인 수단이 다르면 다른 계정이다. 이메일로 계정을 자동으로 합치지 않는다.
+- 탈퇴는 계정을 바로 지우고, 외부 정리(카카오 연결 끊기, Apple 토큰 취소, 데이터 삭제)는 Worker가 뒤에서 처리한다.
+- 계정 연동 API(`/members/me/links/*`)는 구현되어 있지만 앱은 아직 쓰지 않는다.
+
+### 더빙
+
+- 텍스트(200자 이하)를 Typecast TTS로 합성해 mp3를 만든다.
+- 목소리는 두 종류다.
+  - AI 목소리: 서버가 정한 4종 (서현, 서연, 진우, 태우)
+  - 내 목소리: 회원이 녹음 파일로 복제한 목소리 (회원당 1개, 복제 동의 필수)
+- 읽기 속도는 배율(0.5~2.0)로 지정한다.
+- 더빙 요청은 비동기로 처리한다. 서버는 `202`로 접수만 하고, Worker가 합성해 S3에 올린다.
+- 앱은 결과 파일을 presigned URL(서명된 임시 URL, 10분)로 받는다.
+
+### 메모 (제거 예정)
+
+- 메모 CRUD, 키워드·태그 검색, 태그 목록을 제공한다.
+- 모든 조회와 수정은 로그인 회원의 데이터로 한정한다.
+- API 문서(Swagger)에서는 제외되어 있다.
+
+## 기술 스택
+
+| 분류 | 사용 기술 |
+|---|---|
+| 언어·런타임 | Kotlin 2.3, Java 21 (Gradle toolchain이 JDK를 자동으로 받는다) |
+| 프레임워크 | Spring Boot 4.1 (Web MVC, Data JPA, Security, Validation) |
+| DB | PostgreSQL 17, Flyway (스키마 버전 관리) |
+| 조회 | Spring Data JPA, Kotlin JDSL 3.8 (조건 조합 검색) |
+| 인증 | JJWT 0.13 (JWT 발급·검증), SNS 공개키(JWKS) 서명 검증 |
+| 외부 연동 | Typecast TTS, AWS S3 (AWS SDK v2) |
+| API 문서 | springdoc-openapi 3.2 (Swagger UI) |
+| 테스트 | JUnit 5, Testcontainers(PostgreSQL), MockMvc, mockito-kotlin |
+| 빌드·배포 | Gradle 9.7, Docker, GitHub Actions, GHCR, AWS EC2·RDS·SSM |
+
+## 빠른 시작
+
+### 준비물
+
+- Docker (로컬 DB와 테스트에 필요하다)
+- JDK 17 이상 (Gradle을 실행하는 데 필요하다)
+- 컴파일과 실행에 쓰는 Java 21은 Gradle toolchain이 자동으로 받는다.
+
+### 로컬에서 실행 (앱은 Gradle, DB는 Docker)
+
+1. PostgreSQL 컨테이너를 띄운다.
+
+   ```bash
+   docker compose up -d db
+   ```
+
+2. 서버를 실행한다. `JWT_SECRET`은 필수다.
+
+   ```bash
+   JWT_SECRET=$(openssl rand -base64 48) ./gradlew bootRun
+   ```
+
+3. 공개 API로 동작을 확인한다. `200`과 목소리 목록이 오면 정상이다.
+
+   ```bash
+   curl -i http://localhost:8080/dubbing-options
+   ```
+
+4. API 문서를 연다: <http://localhost:8080/swagger-ui.html>
+
+- 서버가 시작할 때 Flyway가 스키마를 자동으로 만든다.
+- 주의: `JWT_SECRET`을 실행할 때마다 새로 만들면 이전에 발급한 토큰은 무효가 된다. 토큰을 유지하려면 같은 값을 쓴다.
+- SNS 로그인과 더빙은 해당 환경변수를 넣어야 동작한다. [환경변수](#환경변수)를 본다.
+
+### 앱까지 컨테이너로 실행
+
+```bash
+JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
+```
+
+- 호스트 포트는 `APP_PORT`로 바꾼다. 예: `APP_PORT=8082`.
+- 중지는 `docker compose down`이다. 데이터는 volume에 남는다.
+- 데이터까지 지우려면 `docker compose down -v`를 쓴다.
+
+### 수동 테스트 도구
+
+| 도구 | 위치 | 설명 |
+|---|---|---|
+| Swagger UI | `/swagger-ui.html` | Authorize 버튼에 access 토큰을 넣고 API를 호출한다 |
+| HTTP 요청 모음 | [memos.http](memos.http) | IntelliJ HTTP Client용 요청 모음 |
+| 테스트 페이지 | `/test.html` | 브라우저에서 API를 호출하는 개발용 페이지 |
+
+## 환경변수
+
+비밀 값은 모두 환경변수로 넣는다. 저장소에는 실제 값을 두지 않는다.
+
+| 변수 | 용도 | 없을 때 |
+|---|---|---|
+| `JWT_SECRET` | JWT 서명 키 (32바이트 이상) | **서버가 시작하지 않는다** |
+| `SPRING_DATASOURCE_URL` | DB 주소 | 로컬 compose DB(`localhost:5432`)를 쓴다 |
+| `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD` | DB 계정 | 로컬 compose DB의 계정을 쓴다 |
+| `KAKAO_APP_ID` | 카카오 토큰이 우리 앱에서 발급됐는지 확인 | 카카오 로그인을 모두 거절한다 |
+| `KAKAO_ADMIN_KEY` | 탈퇴할 때 카카오 연결 끊기 | 카카오 연결 끊기가 실패한다 |
+| `GOOGLE_CLIENT_IDS` | 구글 idToken의 `aud` 허용 목록 (Web 클라이언트 ID) | 구글 로그인을 모두 거절한다 |
+| `APPLE_CLIENT_IDS` | Apple identityToken의 `aud` 허용 목록 (번들 ID) | Apple 로그인을 모두 거절한다 |
+| `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_PRIVATE_KEY` | Apple 토큰 교환·취소 | 탈퇴할 때 Apple 토큰을 취소하지 못한다 |
+| `TOKEN_ENCRYPTION_KEY` | DB에 저장하는 Apple refresh 토큰의 암호화 키 (AES-256-GCM) | Apple 토큰을 저장하지 않는다 |
+| `TYPECAST_API_KEY` | Typecast TTS 호출 | 더빙 작업이 실패한다 |
+| `AWS_S3_BUCKET` | 더빙 결과 파일을 저장할 버킷 | 더빙 작업이 실패한다 |
+| `AWS_REGION` | 버킷 리전 | `ap-northeast-2`를 쓴다 |
+| `SPRINGDOC_API_DOCS_ENABLED`, `SPRINGDOC_SWAGGER_UI_ENABLED` | 운영에서 `false`로 API 문서를 끈다 | API 문서가 켜진다 |
+
+- AWS 액세스 키는 환경변수로 넣지 않는다. 로컬은 `~/.aws/credentials`를 쓰고, EC2는 IAM 역할을 쓴다.
+- 주의: S3 설정을 마치기 전에는 `TYPECAST_API_KEY`를 넣지 않는다. 업로드 실패가 재시도될 때마다 Typecast 크레딧을 다시 쓴다.
+- 주의: `TOKEN_ENCRYPTION_KEY`를 바꾸면 이미 저장한 Apple 토큰을 읽을 수 없다.
+- 값을 넣는 방법은 [docs/s3-setup.md](docs/s3-setup.md)와 [docs/ec2-setup.md](docs/ec2-setup.md)를 본다.
+
+## API 개요
+
+- 공개 API는 `/auth/**`와 `GET /dubbing-options`뿐이다.
+- 나머지 API는 `Authorization: Bearer <accessToken>` 헤더가 필요하다.
+- 요청·응답 형식의 기준은 [docs/openapi.json](docs/openapi.json)이다.
+- 동작 규칙(토큰 재발급, 상태 조회 간격, URL 만료)은 [docs/app-api-guide.md](docs/app-api-guide.md)에 있다.
+
+### 인증 (공개)
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| POST | `/auth/login/kakao` | 카카오 로그인 (카카오 access 토큰을 보낸다) |
+| POST | `/auth/login/google` | 구글 로그인 (idToken을 보낸다) |
+| POST | `/auth/login/apple` | Apple 로그인 (identityToken을 보낸다) |
+| POST | `/auth/refresh` | access 토큰 재발급. refresh 토큰도 새 값으로 바뀐다 |
+| POST | `/auth/logout` | 로그아웃. 그 로그인의 refresh 토큰을 모두 지운다 |
+
+### 회원
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/members/me` | 내 정보 조회 |
+| PATCH | `/members/me` | 프로필(이름) 수정 |
+| DELETE | `/members/me` | 회원 탈퇴 |
+| POST | `/members/me/links/{kakao\|google\|apple}` | 로그인 수단 연결 |
+| DELETE | `/members/me/links/{provider}` | 로그인 수단 연결 해제. `provider`는 `KAKAO`·`GOOGLE`·`APPLE`이다 (마지막 수단은 `409`) |
+
+### 더빙
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/dubbing-options` | 더빙 시트 선택지: AI 목소리, 속도 버튼, 글자 수 한도 (공개, 1시간 캐시) |
+| GET | `/voices` | 고를 수 있는 목소리 전체 (AI 목소리 + 내 목소리) |
+| POST | `/voices` | 내 목소리 등록 (`multipart/form-data`, 25MB 이하) |
+| DELETE | `/voices/{id}` | 내 목소리 삭제 |
+| POST | `/dubbing-jobs` | 더빙 작업 접수 (`202`, `Location` 헤더에 조회 주소) |
+| GET | `/dubbing-jobs/{id}` | 더빙 작업 상태 조회. `COMPLETED`이면 `audioUrl`이 있다 |
+| GET | `/dubbing-jobs` | 내 더빙 작업 목록 (페이징, 최신순) |
+| DELETE | `/dubbing-jobs/{id}` | 더빙 작업과 결과 파일 삭제 |
+
+### 메모 (제거 예정)
+
+| 메서드 | 경로 | 설명 |
+|---|---|---|
+| GET | `/memos` | 메모 목록 (페이징, `keyword`·`tag` 검색) |
+| GET·PUT·DELETE | `/memos/{id}` | 메모 조회·수정·삭제 |
+| POST | `/memos` | 메모 생성 |
+| GET | `/tags` | 내 태그 목록과 태그별 메모 수 |
+
+### 오류 응답
+
+모든 오류는 같은 형식이다. 앱은 HTTP 상태 코드와 `code`로 분기한다.
+
+```json
+{
+  "code": "INVALID_REQUEST",
+  "message": "요청 값이 올바르지 않습니다",
+  "fieldErrors": [
+    { "field": "nickname", "reason": "닉네임은 20자 이하여야 합니다" }
+  ]
+}
+```
+
+- 남의 리소스에 접근하면 `403`이 아니라 `404`를 준다. 리소스의 존재를 숨기기 위해서다.
+
+## 아키텍처
+
+단일 Gradle 모듈이다. 기능(도메인) 단위로 최상위 패키지를 나누고, 각 도메인 안을 4개 레이어로 나눈다.
+
+```
+io.github.qkqnfld.information_management
+├── common/
+│   ├── config/           # OpenAPI, S3, JDSL 설정
+│   ├── exception/        # 도메인 예외의 공통 부모 (NotFoundException 등)
+│   ├── presentation/     # ErrorResponse, PageResponse, GlobalExceptionHandler
+│   └── security/         # SecurityConfig, JWT 필터·발급, TokenCipher
+├── member/               # 인증, 회원, 탈퇴
+├── dubbing/              # 목소리, 더빙 작업
+└── memo/                 # 메모, 태그 (제거 예정)
+```
+
+각 도메인의 레이어:
+
+| 레이어 | 내용 |
+|---|---|
+| `presentation` | `~Controller`, `~Request`·`~Response` DTO |
+| `application` | `~Service`(트랜잭션 경계), 필요할 때만 `~Facade`, Worker, 스케줄러 |
+| `domain` | `@Entity`, enum, 도메인 예외 |
+| `infrastructure` | Spring Data 리포지토리, 외부 API 클라이언트 |
+
+### 의존성 규칙
+
+- 허용 방향은 `presentation → application → (domain, infrastructure)`다. 역방향은 금지한다.
+- `@Entity`를 API 응답으로 직접 내보내지 않는다. Response DTO로 변환한다.
+- 엔티티의 상태는 의도가 드러나는 메서드(예: `DubbingJob.complete()`)로만 바꾼다. 세터를 두지 않는다.
+- 다른 도메인은 그 도메인의 Service로만 접근한다.
+- 도메인 경계를 넘는 참조는 객체 연관관계가 아니라 id(`Long`)로 한다.
+
+### Facade 규칙 (선택적 Facade)
+
+- 기본 흐름은 Controller → Service 직행이다.
+- Facade는 하나의 유스케이스가 둘 이상의 Service를 조합할 때만 만든다. Facade는 `application`에 둔다.
+- Service끼리는 서로 호출하지 않는다. 조합이 필요하면 Facade로 올린다.
+- 지금은 `~Facade`라는 이름의 클래스가 없다. `DubbingDataCleaner`가 두 Service(`DubbingJobService`, `VoiceService`)를 조합하는 Facade 역할을 한다.
+
+### 도메인 간 의존 방향
+
+- 도메인 간 의존은 한 방향으로만 둔다.
+- 순환 의존이 생기면 id 참조로 낮추거나 Spring 이벤트로 방향을 끊는다.
+- 지금 도메인 간 의존은 `dubbing → member`와 `memo → member`뿐이다. 두 의존 모두 `WithdrawnMemberDataCleaner` 계약 하나를 가리킨다.
+- 회원 도메인은 더빙·메모 도메인을 모른다.
+
+전체 규칙은 [CLAUDE.md](CLAUDE.md)에 있다.
+
+## 핵심 설계
+
+### 더빙: DB를 큐로 쓰는 비동기 처리
+
+TTS 합성은 수 초에서 수십 초가 걸린다. 그래서 HTTP 요청 안에서 합성하지 않는다.
+
+```mermaid
+sequenceDiagram
+    participant App as 앱
+    participant API as 서버 API
+    participant DB as PostgreSQL
+    participant Worker as DubbingJobWorker
+    participant TTS as Typecast
+    participant S3 as S3
+
+    App->>API: POST /dubbing-jobs
+    API->>DB: 작업 저장 (PENDING)
+    API-->>App: 202 Accepted + Location
+    loop 1초 간격
+        Worker->>DB: 작업 가져오기 (for update skip locked)
+        DB-->>Worker: 작업 1건 (PROCESSING)
+        Worker->>TTS: 합성 요청
+        TTS-->>Worker: mp3
+        Worker->>S3: 업로드
+        Worker->>DB: 완료 기록 (COMPLETED)
+    end
+    App->>API: GET /dubbing-jobs/{id}
+    API-->>App: status, audioUrl (presigned URL)
+    App->>S3: 파일 다운로드
+```
+
+- Worker는 합성과 업로드를 트랜잭션 밖에서 한다. 긴 외부 호출 동안 DB 커넥션을 잡지 않기 위해서다.
+- 작업 가져오기는 `for update skip locked`를 쓴다. 여러 Worker가 같은 작업을 중복 처리하지 않는다.
+- 일시적인 오류(429, 5xx, 네트워크 오류, S3 업로드 실패)는 3번까지 시도한다.
+- 입력 오류와 업체의 거절(인증 실패, 크레딧 부족)은 바로 `FAILED`가 된다.
+- `PROCESSING`으로 5분 넘게 멈춘 작업은 Worker가 다시 가져온다. 서버가 처리 중에 멈춘 경우에 대비한다.
+- S3 버킷은 비공개다. 파일은 서버를 거치지 않고 앱이 S3에서 직접 받는다.
+- `TtsClient` 인터페이스가 TTS 업체를 숨긴다. 업체를 바꿀 때는 구현체(`TypecastTtsClient`)만 교체한다.
+- 업체가 발급한 목소리 id는 앱에 노출하지 않는다. 앱이 그 값을 직접 보낼 수 있으면 남의 목소리로 합성할 수 있기 때문이다.
+
+### 인증: refresh 토큰 교체와 재사용 감지
+
+- access 토큰은 무상태 JWT다. 서버는 세션을 만들지 않고, 요청마다 토큰의 서명과 만료를 검사한다.
+- 서버는 토큰의 회원이 아직 있는지도 확인한다. 탈퇴한 회원의 토큰은 남은 수명이 있어도 거절한다.
+- refresh 토큰은 난수(UUID)이고, DB에는 SHA-256 해시만 저장한다. DB가 새어도 토큰을 쓸 수 없다.
+- 같은 로그인에서 이어진 refresh 토큰은 `familyId`로 묶는다.
+- 교체된 토큰은 1분 동안만 다시 받는다. 동시 재발급과 응답 유실에 대비한다.
+- 1분이 지난 뒤 교체된 토큰이 오면 토큰 유출로 보고 묶음 전체를 지운다.
+- 만료된 refresh 토큰은 매일 04시 배치(`RefreshTokenCleanupScheduler`)가 정리한다.
+
+### SNS 토큰 검증
+
+| SNS | 검증 방법 |
+|---|---|
+| 카카오 | access 토큰으로 사용자 정보를 조회하고, 토큰의 `app_id`가 `KAKAO_APP_ID`인지 확인한다 |
+| 구글 | idToken의 서명을 공개키(JWKS)로 서버가 직접 검증하고, `aud`를 확인한다 |
+| Apple | identityToken의 서명을 공개키(JWKS)로 서버가 직접 검증하고, `aud`를 확인한다 |
+
+### 회원 탈퇴: 한 트랜잭션 + 후처리 큐
+
+1. 서버는 한 트랜잭션에서 후처리 작업(`withdrawal_tasks`)을 등록하고 계정을 지운다.
+2. 서버는 바로 `204`를 응답한다. 외부 호출은 이 요청 안에서 하지 않는다.
+3. `WithdrawalTaskWorker`가 후처리 작업을 처리한다. 실패하면 간격을 1, 2, 4, 8분으로 늘려 10번까지 시도한다.
+
+- 작업 등록과 계정 삭제가 한 트랜잭션이다. 둘 중 하나만 일어나지 않는다.
+- 회원 도메인은 다른 도메인을 모른다. 각 도메인이 `WithdrawnMemberDataCleaner`를 구현해 자기 데이터를 지운다 (의존성 역전).
+- 탈퇴 직후 남은 access 토큰은 `JwtAuthenticationFilter`가 거절한다.
+
+## DB 마이그레이션
+
+스키마는 Flyway가 관리한다. Hibernate는 엔티티와 DB가 일치하는지 검증만 한다 (`ddl-auto=validate`).
+
+| 파일 | 내용 |
+|---|---|
+| `V1__init_schema.sql` | 회원, 로그인 수단, refresh 토큰, 메모, 태그 |
+| `V2__create_dubbing_tables.sql` | 내 목소리(`custom_voices`), 더빙 작업(`dubbing_jobs`) |
+| `V3__sns_only_login_and_withdrawal.sql` | 비밀번호 로그인 제거, 이메일 유니크 제거, 탈퇴 후처리 작업(`withdrawal_tasks`) |
+| `V4__dubbing_speed_and_voices.sql` | 더빙 속도 배율 추가, 동작 확인용 AI 목소리의 작업 행 삭제 |
+| `V5__refresh_token_rotation.sql` | refresh 토큰 해시 저장과 교체(`family_id`, `rotated_at`) |
+
+스키마를 바꾸는 절차:
+
+1. 엔티티를 수정한다.
+2. 다음 번호의 새 파일을 `src/main/resources/db/migration/`에 추가한다.
+
+- 주의: 이미 적용된 V 파일은 수정하지 않는다. 체크섬이 달라져 서버가 시작하지 않는다.
+
+## 테스트
+
+```bash
+./gradlew test
+```
+
+- **Docker가 필요하다.** Testcontainers가 PostgreSQL 17 컨테이너를 자동으로 띄운다.
+- 운영과 같은 DB로 테스트한다. DB 방언 차이로 생기는 오류를 미리 잡는다.
+- API 테스트는 `@SpringBootTest` + MockMvc로 HTTP 요청부터 DB까지 통과시킨다.
+- 외부 연동(SNS 클라이언트, `TtsClient`, `AudioStorage`)은 `@MockitoBean`으로 대체한다.
+- 외부 API 클라이언트는 `MockRestServiceServer`로 단위 테스트한다.
+- Worker는 자동 실행을 막고, 테스트가 `processNext()`를 직접 호출한다.
+- 주의: 테스트용 `application.properties`는 main의 파일을 대체한다. main에 필수 속성을 추가하면 테스트 쪽에도 추가한다.
+
+## CI와 배포
+
+GitHub Actions 워크플로([.github/workflows/ci.yml](.github/workflows/ci.yml))가 처리한다.
+
+| 트리거 | 동작 |
+|---|---|
+| Pull Request | 테스트와 빌드만 한다 |
+| `main` push | 테스트 → Docker 이미지 빌드 → GHCR 푸시 → 개발 서버(EC2) 배포 |
+| `v*` 태그 push | 테스트 → 버전 태그 이미지를 GHCR에 푸시 |
+
+- 테스트가 실패하면 이미지를 만들지 않는다.
+- 배포는 AWS SSM Run Command를 쓴다. GitHub는 EC2에 SSH로 접속하지 않는다.
+- AWS 자격 증명은 OIDC로 받는다. 액세스 키를 GitHub 시크릿에 저장하지 않는다.
+- 배포는 이 커밋의 이미지(`sha-<커밋>`)를 쓴다. 어떤 커밋이 떠 있는지 정확히 알 수 있다.
+- 지금 EC2는 개발 서버다. 출시할 때 운영 서버로 전환한다.
+
+## 문서
+
+| 문서 | 내용 |
+|---|---|
+| [docs/app-api-guide.md](docs/app-api-guide.md) | 앱 연동 가이드: 동작 규칙, 오류 코드, CMP 구현 메모 |
+| [docs/openapi.json](docs/openapi.json) | API 형식 (서버 코드에서 자동 생성) |
+| [docs/ec2-setup.md](docs/ec2-setup.md) | EC2 생성, Docker 배포, 자동 배포 설정 |
+| [docs/rds-setup.md](docs/rds-setup.md) | RDS(PostgreSQL) 생성과 연결 |
+| [docs/s3-setup.md](docs/s3-setup.md) | S3 버킷, IAM 정책·역할, 로컬 자격 증명 |
+| [docs/dubbing-todo.md](docs/dubbing-todo.md) | 남은 작업과 발견한 문제 |
+| [CLAUDE.md](CLAUDE.md) | 아키텍처 규칙과 작업 규칙 |
+
+## 남은 작업
+
+전체 목록은 [docs/dubbing-todo.md](docs/dubbing-todo.md)에 있다. 출시 전에 필요한 항목은 아래와 같다.
+
+- 운영 환경 분리 (지금 EC2를 운영으로 전환, 도메인과 HTTPS 적용)
+- 회원별 하루 더빙 사용량 제한
+- 웹 탈퇴 요청 페이지
+- Apple 로그인의 `nonce` 필수화
+- 메모 기능 제거
