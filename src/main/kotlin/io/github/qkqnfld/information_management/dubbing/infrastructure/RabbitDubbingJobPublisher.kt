@@ -4,7 +4,7 @@ import org.springframework.amqp.rabbit.core.RabbitTemplate
 import org.springframework.stereotype.Component
 
 /**
- * RabbitMQ로 더빙 작업 id를 보낸다 (메시지 큐 실습 1단계).
+ * RabbitMQ로 더빙 작업 id를 보낸다 (메시지 큐 실습).
  * RabbitTemplate은 Spring Boot가 application.properties의 spring.rabbitmq 설정으로 만들어 준다.
  */
 @Component
@@ -21,5 +21,13 @@ class RabbitDubbingJobPublisher(
      */
     override fun publish(jobId: Long) {
         rabbitTemplate.convertAndSend(DubbingQueueConfig.DUBBING_JOB_QUEUE, jobId.toString())
+    }
+
+    /**
+     * 작업 큐 대신 대기 큐에 넣는다.
+     * 얼마나 기다릴지는 메시지가 아니라 대기 큐의 설정(TTL)이 정한다 (DubbingQueueConfig).
+     */
+    override fun publishDelayed(jobId: Long) {
+        rabbitTemplate.convertAndSend(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId.toString())
     }
 }

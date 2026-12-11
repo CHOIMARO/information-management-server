@@ -6,11 +6,14 @@ import io.github.qkqnfld.information_management.dubbing.infrastructure.AudioStor
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobRepository
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingQueueConfig
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsClient
+import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsErrorType
+import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsException
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsVoice
 import io.github.qkqnfld.information_management.support.TestMembers
 import org.awaitility.Awaitility.await
 import org.junit.jupiter.api.BeforeEach
 import org.mockito.kotlin.any
+import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
 import org.springframework.amqp.rabbit.core.RabbitTemplate
@@ -29,12 +32,14 @@ import org.testcontainers.rabbitmq.RabbitMQContainer
 import java.time.Duration
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 
 /**
- * 더빙 작업 메시지 흐름 통합 테스트 (메시지 큐 실습 2단계).
+ * 더빙 작업 메시지 흐름 통합 테스트 (메시지 큐 실습).
  *
  * 다른 테스트는 메시지 발행을 가짜로 바꾸고 리스너를 꺼 둔다. 이 테스트만 진짜 RabbitMQ를 쓴다.
  * 그래서 "작업 접수 → 메시지 발행 → 리스너 수신 → 작업 처리"가 실제로 이어지는지 확인한다.
+ * 브로커가 하는 일(대기 큐에서 작업 큐로 옮기기, 거절한 메시지를 DLQ로 옮기기)도 여기서만 확인할 수 있다.
  * TTS 업체(TtsClient)와 S3(AudioStorage)는 여기서도 가짜다.
  *
  * 브로커는 Testcontainers가 컨테이너로 띄운다 (Docker 필요). 로컬의 compose 브로커와는 별개다.
@@ -87,6 +92,31 @@ class DubbingJobMessagingTest {
         awaitCompleted(jobId)
     }
 
+    @Test
+    fun `일시적인 오류로 실패한 작업은 대기 큐를 거쳐 다시 처리된다`() {
+        whenever(ttsClient.synthesize(any(), any(), any()))
+            .thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
+            .thenReturn(byteArrayOf(1, 2, 3))
+
+        val jobId = createJobId("""{"text":"한 번 실패","presetVoice":"SEOHYEON"}""")
+
+        // 1번째 시도 실패 → 대기 큐 → (대기 시간) → 작업 큐 → 2번째 시도 성공
+        awaitCompleted(jobId)
+        verify(ttsClient, times(2)).synthesize(any(), any(), any())
+        assertEquals(2, dubbingJobRepository.findByIdOrNull(jobId)?.attempts)
+    }
+
+    @Test
+    fun `리스너가 거절한 메시지는 DLQ에 쌓인다`() {
+        val payload = "DLQ 확인용 메시지"
+        rabbitTemplate.convertAndSend(DubbingQueueConfig.DUBBING_JOB_QUEUE, payload)
+
+        // 다른 테스트가 남긴 메시지가 DLQ에 먼저 있을 수 있다. 그래서 이 테스트가 보낸 메시지가 나올 때까지 꺼낸다.
+        val found = generateSequence { rabbitTemplate.receiveAndConvert(DubbingQueueConfig.DUBBING_JOB_DEAD_LETTER_QUEUE, RECEIVE_TIMEOUT_MS) }
+            .firstOrNull { it == payload }
+        assertNotNull(found, "거절한 메시지가 DLQ에 없다")
+    }
+
     // ==================== 도우미 ====================
 
     private fun createJobId(json: String): Long {
@@ -109,6 +139,12 @@ class DubbingJobMessagingTest {
     companion object {
         private val AWAIT_TIMEOUT: Duration = Duration.ofSeconds(10)
 
+        /** DLQ에서 메시지 하나를 기다리는 최대 시간. */
+        private const val RECEIVE_TIMEOUT_MS = 5_000L
+
+        /** 테스트에서 쓰는 재시도 대기 시간. 기본값(10초)은 테스트에 너무 길다. */
+        private const val RETRY_DELAY_MS = 300
+
         /**
          * 테스트용 브로커. 이 클래스가 처음 쓰일 때 컨테이너를 띄운다.
          * 테스트 JVM이 끝나면 Testcontainers가 컨테이너를 지운다.
@@ -128,6 +164,7 @@ class DubbingJobMessagingTest {
             registry.add("spring.rabbitmq.username") { rabbit.adminUsername }
             registry.add("spring.rabbitmq.password") { rabbit.adminPassword }
             registry.add("spring.rabbitmq.listener.simple.auto-startup") { true }
+            registry.add("dubbing.queue.retry-delay-ms") { RETRY_DELAY_MS }
         }
     }
 }

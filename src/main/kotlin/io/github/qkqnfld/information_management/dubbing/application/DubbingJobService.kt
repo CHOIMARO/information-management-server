@@ -35,6 +35,7 @@ class DubbingJobService(
     private val dubbingJobPublisher: DubbingJobPublisher,
     @Value("\${dubbing.worker.max-attempts:3}") private val maxAttempts: Int,
     @Value("\${dubbing.worker.stale-after-minutes:5}") private val staleAfterMinutes: Long,
+    @Value("\${dubbing.worker.pending-idle-seconds:60}") private val pendingIdleSeconds: Long,
 ) {
 
     private val log = LoggerFactory.getLogger(DubbingJobService::class.java)
@@ -69,17 +70,19 @@ class DubbingJobService(
      *   실제로 20건 중 1건을 받는 쪽이 놓쳤다.
      * - 메시지는 나갔는데 트랜잭션이 롤백되면, 없는 작업의 메시지가 큐에 남는다.
      *
-     * 발행이 실패해도 접수는 성공으로 둔다. 작업은 이미 DB에 PENDING으로 저장되었다.
-     * 메시지가 없어도 Worker의 폴링이 그 작업을 찾아 처리한다.
+     * 발행이 실패해도 예외를 내지 않는다. 작업은 이미 DB에 PENDING으로 저장되었다.
+     * 메시지가 없으면 Worker의 폴링이 나중에 그 작업을 찾아 처리한다 (dubbing.worker.pending-idle-seconds).
+     *
+     * @param delayed true면 대기 큐에 넣는다. 정해진 시간 뒤에 작업 큐로 넘어간다 (다시 시도할 때)
      */
-    private fun publishAfterCommit(jobId: Long) {
+    private fun publishAfterCommit(jobId: Long, delayed: Boolean = false) {
         TransactionSynchronizationManager.registerSynchronization(
             object : TransactionSynchronization {
                 override fun afterCommit() {
                     try {
-                        dubbingJobPublisher.publish(jobId)
+                        if (delayed) dubbingJobPublisher.publishDelayed(jobId) else dubbingJobPublisher.publish(jobId)
                     } catch (e: Exception) {
-                        log.warn("작업 메시지 발행 실패. 폴링이 처리한다: jobId={}", jobId, e)
+                        log.warn("작업 메시지 발행 실패. 폴링이 처리한다: jobId={}, delayed={}", jobId, delayed, e)
                     }
                 }
             },
@@ -124,25 +127,42 @@ class DubbingJobService(
     // ==================== Worker 전용 ====================
 
     /**
-     * 처리할 작업 하나를 가져와 PROCESSING으로 바꾼다. 처리할 작업이 없으면 null을 반환한다.
+     * 폴링용. 메시지가 빠져서 오래 멈춘 작업 하나를 가져와 PROCESSING으로 바꾼다. 그런 작업이 없으면 null을 반환한다.
      * 엔티티 대신 값 사본(DubbingTask)을 반환한다. Worker는 트랜잭션 밖에서 일하기 때문이다.
+     *
+     * 방금 접수한 작업과 다시 시도하려고 기다리는 작업은 가져오지 않는다. 그 작업들은 메시지가 시작시킨다.
      */
     @Transactional
     fun claimNext(now: LocalDateTime = LocalDateTime.now()): DubbingTask? {
-        val job = dubbingJobRepository.findNextForProcessing(staleBefore = now.minusMinutes(staleAfterMinutes))
-            ?: return null
+        val job = dubbingJobRepository.findNextForProcessing(
+            pendingIdleBefore = now.minusSeconds(pendingIdleSeconds),
+            staleBefore = now.minusMinutes(staleAfterMinutes),
+        ) ?: return null
         return startProcessing(job, now)
     }
 
     /**
-     * 메시지로 받은 작업 id의 작업을 가져와 PROCESSING으로 바꾼다 (메시지 큐 실습 2단계).
+     * 메시지로 받은 작업 id의 작업을 가져와 PROCESSING으로 바꾼다.
      * 메시지는 신호일 뿐이고 기준은 DB의 상태다. 그래서 작업이 아직 PENDING일 때만 가져온다.
      *
+     * 예외: 브로커가 다시 전달한 메시지(redelivered)는 PROCESSING인 작업도 가져온다.
+     * 다시 전달되었다는 것은 그 메시지를 먼저 받은 서버가 확인 응답 없이 끊겼다는 뜻이다.
+     * 그 서버가 작업을 PROCESSING으로 바꾼 뒤에 멈췄다면, 지금 이어받지 않으면 작업이 오래 멈춘다.
+     * 드물게 먼저 받은 서버가 아직 살아 있을 수 있다. 그때는 같은 작업을 두 번 합성한다 (at-least-once).
+     *
+     * @param redelivered 브로커가 다시 전달한 메시지인지
      * @return 가져온 작업의 사본. 작업이 없거나 이미 다른 쪽이 가져갔으면 null (그 메시지는 버려도 된다)
      */
     @Transactional
-    fun claim(jobId: Long, now: LocalDateTime = LocalDateTime.now()): DubbingTask? {
-        val job = dubbingJobRepository.findPendingByIdForUpdate(jobId) ?: return null
+    fun claim(jobId: Long, redelivered: Boolean, now: LocalDateTime = LocalDateTime.now()): DubbingTask? {
+        val job = if (redelivered) {
+            dubbingJobRepository.findUnfinishedByIdForUpdate(jobId)
+        } else {
+            dubbingJobRepository.findPendingByIdForUpdate(jobId)
+        } ?: return null
+        if (job.status == DubbingJobStatus.PROCESSING) {
+            log.warn("처리 도중 끊긴 작업을 이어받음: jobId={}, attempts={}", jobId, job.attempts)
+        }
         return startProcessing(job, now)
     }
 
@@ -179,6 +199,10 @@ class DubbingJobService(
     /**
      * 처리 실패를 기록한다.
      * 일시적인 오류이고 재시도 횟수가 남았으면 PENDING으로 되돌리고, 아니면 FAILED로 끝낸다.
+     *
+     * PENDING으로 되돌린 작업은 대기 큐에 메시지를 넣는다 (메시지 큐 실습 3단계).
+     * 대기 시간이 지나면 브로커가 그 메시지를 작업 큐로 옮기고, 리스너가 다시 시도한다.
+     * 시도 횟수는 메시지가 아니라 DB(attempts)가 센다. 그래서 FAILED가 된 작업에는 메시지를 넣지 않는다.
      */
     @Transactional
     fun recordFailure(jobId: Long, reason: String, retryable: Boolean) {
@@ -186,6 +210,7 @@ class DubbingJobService(
         if (job == null || job.status != DubbingJobStatus.PROCESSING) return
         if (retryable && job.hasAttemptsLeft(maxAttempts)) {
             job.retryLater(reason)
+            publishAfterCommit(jobId, delayed = true)
         } else {
             job.fail(reason)
         }

@@ -1,5 +1,6 @@
 package io.github.qkqnfld.information_management.dubbing
 
+import io.github.qkqnfld.information_management.dubbing.application.DubbingJobService
 import io.github.qkqnfld.information_management.dubbing.application.DubbingJobWorker
 import io.github.qkqnfld.information_management.dubbing.domain.PresetVoice
 import io.github.qkqnfld.information_management.dubbing.infrastructure.AudioStorage
@@ -20,9 +21,11 @@ import org.mockito.kotlin.never
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
+import org.springframework.amqp.AmqpRejectAndDontRequeueException
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.data.repository.findByIdOrNull
 import org.springframework.http.MediaType
 import org.springframework.mock.web.MockMultipartFile
 import org.springframework.test.context.bean.override.mockito.MockitoBean
@@ -36,13 +39,18 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.header
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
+import java.time.LocalDateTime
 import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 
 /**
  * 더빙 작업 API 통합 테스트.
  * TTS 업체(TtsClient), S3(AudioStorage), 메시지 큐(DubbingJobPublisher)만 가짜로 바꾼다.
  * 실제 브로커로 메시지가 가는지는 DubbingJobMessagingTest가 따로 검증한다.
  * Worker는 자동 실행을 막아 두고(test application.properties), processNext()를 직접 불러 처리 시점을 통제한다.
+ * 폴링은 원래 오래 멈춘 작업만 가져온다. 테스트 설정은 그 기준을 0초로 두어 방금 만든 작업도 가져오게 한다.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -56,6 +64,9 @@ class DubbingJobApiTest {
 
     @Autowired
     private lateinit var worker: DubbingJobWorker
+
+    @Autowired
+    private lateinit var dubbingJobService: DubbingJobService
 
     @Autowired
     private lateinit var dubbingJobRepository: DubbingJobRepository
@@ -108,7 +119,7 @@ class DubbingJobApiTest {
     fun `메시지를 받으면 그 작업을 처리한다`() {
         val jobId = createJobId("""{"text":"메시지로 시작","presetVoice":"SEOHYEON"}""")
 
-        worker.onJobMessage(jobId.toString())
+        worker.onJobMessage(jobId.toString(), false)
 
         verify(ttsClient).synthesize("메시지로 시작", TtsVoice.Preset(PresetVoice.SEOHYEON), 1.0)
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
@@ -119,8 +130,8 @@ class DubbingJobApiTest {
     fun `같은 메시지를 두 번 받아도 한 번만 합성한다`() {
         val jobId = createJobId("""{"text":"중복 메시지","presetVoice":"SEOHYEON"}""")
 
-        worker.onJobMessage(jobId.toString())
-        worker.onJobMessage(jobId.toString())
+        worker.onJobMessage(jobId.toString(), false)
+        worker.onJobMessage(jobId.toString(), false)
 
         verify(ttsClient, times(1)).synthesize(any(), any(), any())
     }
@@ -130,20 +141,103 @@ class DubbingJobApiTest {
         val jobId = createJobId("""{"text":"폴링이 먼저","presetVoice":"SEOHYEON"}""")
 
         worker.processNext()
-        worker.onJobMessage(jobId.toString())
+        worker.onJobMessage(jobId.toString(), false)
 
         verify(ttsClient, times(1)).synthesize(any(), any(), any())
     }
 
     @Test
-    fun `없는 작업의 메시지와 작업 id가 아닌 메시지는 오류 없이 버린다`() {
-        worker.onJobMessage("999999")
-        worker.onJobMessage("작업 id가 아님")
+    fun `없는 작업의 메시지는 오류 없이 버린다`() {
+        worker.onJobMessage("999999", false)
 
         verify(ttsClient, never()).synthesize(any(), any(), any())
     }
 
+    @Test
+    fun `작업 id가 아닌 메시지는 거절한다`() {
+        // 거절한 메시지는 브로커가 DLQ로 옮긴다. 그 부분은 DubbingJobMessagingTest가 진짜 브로커로 확인한다.
+        assertFailsWith<AmqpRejectAndDontRequeueException> {
+            worker.onJobMessage("작업 id가 아님", false)
+        }
+    }
+
+    // ==================== 재시도 (대기 큐) ====================
+
+    @Test
+    fun `일시적인 오류로 실패하면 대기 큐에 메시지를 넣어 다시 시도하게 한다`() {
+        whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
+        val jobId = createJobId("""{"text":"대기 큐로","presetVoice":"SEOHYEON"}""")
+
+        worker.onJobMessage(jobId.toString(), false)
+
+        verify(dubbingJobPublisher).publishDelayed(jobId)
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("PENDING"))
+    }
+
+    @Test
+    fun `마지막 시도까지 실패하면 FAILED가 되고 대기 큐에 더 넣지 않는다`() {
+        whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
+        val jobId = createJobId("""{"text":"세 번 실패","presetVoice":"SEOHYEON"}""")
+
+        repeat(3) { worker.onJobMessage(jobId.toString(), false) }
+
+        // 1번째와 2번째 실패 뒤에만 대기 큐에 넣는다. 3번째 실패는 FAILED로 끝난다.
+        verify(dubbingJobPublisher, times(2)).publishDelayed(jobId)
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("FAILED"))
+    }
+
+    @Test
+    fun `다시 시도해도 소용없는 오류는 대기 큐에 넣지 않는다`() {
+        whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.INVALID_INPUT, "422"))
+        val jobId = createJobId("""{"text":"입력 오류","presetVoice":"SEOHYEON"}""")
+
+        worker.onJobMessage(jobId.toString(), false)
+
+        verify(dubbingJobPublisher, never()).publishDelayed(any())
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("FAILED"))
+    }
+
+    // ==================== 서버가 처리 도중 멈춘 경우 (다시 전달된 메시지) ====================
+
+    @Test
+    fun `처리 중이던 작업의 메시지가 다시 전달되면 그 작업을 이어받는다`() {
+        val jobId = createJobId("""{"text":"이어받기","presetVoice":"SEOHYEON"}""")
+        // 다른 서버가 작업을 가져간 뒤(PROCESSING) 확인 응답 없이 멈춘 상황을 만든다
+        dubbingJobService.claim(jobId, redelivered = false)
+
+        worker.onJobMessage(jobId.toString(), true)
+
+        verify(ttsClient, times(1)).synthesize(any(), any(), any())
+        assertEquals(2, dubbingJobRepository.findByIdOrNull(jobId)?.attempts)
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("COMPLETED"))
+    }
+
+    @Test
+    fun `처리 중인 작업의 메시지가 다시 전달된 것이 아니면 버린다`() {
+        val jobId = createJobId("""{"text":"다른 서버가 처리 중","presetVoice":"SEOHYEON"}""")
+        dubbingJobService.claim(jobId, redelivered = false)
+
+        worker.onJobMessage(jobId.toString(), false)
+
+        verify(ttsClient, never()).synthesize(any(), any(), any())
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("PROCESSING"))
+    }
+
     // ==================== 폴링 ====================
+
+    @Test
+    fun `폴링은 대기 시간이 지나지 않은 작업을 가져가지 않는다`() {
+        val jobId = createJobId("""{"text":"방금 접수","presetVoice":"SEOHYEON"}""")
+
+        // 테스트 설정의 기준은 0초다. 그래서 "지금"을 접수 이전으로 주어, 아직 기준 시간이 지나지 않은 상황을 만든다.
+        assertNull(dubbingJobService.claimNext(now = LocalDateTime.now().minusMinutes(1)))
+        assertEquals(jobId, dubbingJobService.claimNext()?.jobId)
+    }
 
     @Test
     fun `Worker가 처리하면 COMPLETED가 되고 다운로드 URL이 생긴다`() {

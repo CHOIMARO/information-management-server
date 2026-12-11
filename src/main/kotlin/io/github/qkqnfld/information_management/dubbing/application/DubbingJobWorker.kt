@@ -6,20 +6,25 @@ import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsClient
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsErrorType
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsException
 import org.slf4j.LoggerFactory
+import org.springframework.amqp.AmqpRejectAndDontRequeueException
 import org.springframework.amqp.rabbit.annotation.RabbitListener
+import org.springframework.amqp.support.AmqpHeaders
+import org.springframework.messaging.handler.annotation.Header
+import org.springframework.messaging.handler.annotation.Payload
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 
 /**
- * 더빙 작업 처리기. PENDING 작업을 하나씩 가져와 합성하고 S3에 올린다.
+ * 더빙 작업 처리기. 작업을 하나씩 가져와 합성하고 S3에 올린다.
  *
- * 작업을 시작하는 신호는 두 가지다 (메시지 큐 실습 2단계).
- * - 메시지: RabbitMQ 큐에서 작업 id를 받으면 그 작업을 바로 처리한다 (onJobMessage).
- * - 폴링: 1초마다 DB를 조회한다 (processNext). 재시도할 작업과 처리 도중 멈춘 작업을 맡는다.
+ * 작업을 시작하는 신호는 두 가지다 (메시지 큐 실습 3단계).
+ * - 메시지: RabbitMQ 큐에서 작업 id를 받으면 그 작업을 처리한다 (onJobMessage). 평소의 처리는 모두 이쪽이다.
+ *   일시적인 오류로 실패한 작업도 메시지로 다시 온다. 브로커의 대기 큐가 정해진 시간 뒤에 다시 전달한다.
+ * - 폴링: 30초마다 DB를 조회한다 (processNext). 메시지가 빠져서 오래 멈춘 작업만 가져온다 (누락 보정).
  * 둘이 같은 작업을 함께 가져가지 못하게 DubbingJobService가 DB의 행 잠금으로 막는다.
  *
  * 처리 순서와 트랜잭션:
- * 1. 작업 가져오기 (짧은 트랜잭션 1, DubbingJobService.claimNext)
+ * 1. 작업 가져오기 (짧은 트랜잭션 1, DubbingJobService.claim 또는 claimNext)
  * 2. Typecast 합성 + S3 업로드 (트랜잭션 밖)
  * 3. 결과 기록 (짧은 트랜잭션 2, complete 또는 recordFailure)
  * 2번을 트랜잭션 밖에서 하는 이유: 트랜잭션은 DB 커넥션을 잡고 있다.
@@ -38,12 +43,12 @@ class DubbingJobWorker(
     private val log = LoggerFactory.getLogger(DubbingJobWorker::class.java)
 
     /**
-     * 처리할 작업을 하나 꺼내 처리한다.
-     * fixedDelay: 이전 실행이 끝난 뒤 지정한 시간(기본 1초)이 지나면 다시 실행한다.
+     * 메시지가 빠져서 오래 멈춘 작업을 하나 꺼내 처리한다 (누락 보정).
+     * fixedDelay: 이전 실행이 끝난 뒤 지정한 시간(기본 30초)이 지나면 다시 실행한다.
      * 테스트는 initial-delay를 길게 잡아 자동 실행을 막고, 이 메서드를 직접 부른다.
      */
     @Scheduled(
-        fixedDelayString = "\${dubbing.worker.fixed-delay-ms:1000}",
+        fixedDelayString = "\${dubbing.worker.fixed-delay-ms:30000}",
         initialDelayString = "\${dubbing.worker.initial-delay-ms:5000}",
     )
     fun processNext() {
@@ -52,35 +57,41 @@ class DubbingJobWorker(
     }
 
     /**
-     * 큐에서 메시지(작업 id)를 받아 그 작업을 처리한다 (메시지 큐 실습 2단계).
+     * 큐에서 메시지(작업 id)를 받아 그 작업을 처리한다.
      * 큐에 메시지가 오면 Spring이 이 메서드를 부른다.
      *
-     * 확인 응답(ack): 이 메서드가 정상적으로 끝나면 Spring이 브로커에 "처리했다"고 알린다.
-     * 그때 브로커가 메시지를 큐에서 지운다.
-     *
-     * 예외를 밖으로 내보내지 않는다. 내보내면 브로커가 메시지를 곧바로 다시 전달한다 (기본 설정).
-     * 같은 실패가 끝없이 반복될 수 있다. 2단계에서는 로그만 남기고 메시지를 버린다.
-     * 작업은 DB에 남아 있으므로 폴링이 나중에 처리한다. 재시도를 브로커에 맡기는 일은 3단계에서 한다.
+     * 이 메서드가 어떻게 끝나는지에 따라 브로커가 메시지를 다르게 다룬다.
+     * - 정상 종료: Spring이 확인 응답(ack)을 보낸다. 브로커가 메시지를 지운다.
+     *   합성이 실패한 경우도 정상 종료다. 실패는 DB에 기록했다.
+     *   다시 시도할 작업이면 DubbingJobService가 대기 큐에 새 메시지를 넣었다.
+     * - AmqpRejectAndDontRequeueException: Spring이 메시지를 거절한다 (큐에 다시 넣지 않는다).
+     *   브로커가 그 메시지를 DLQ로 옮긴다. 이 메시지를 처리할 수 없을 때 쓴다 (작업 id가 아닌 본문, DB 장애 등).
+     *   다른 예외를 그대로 내보내면 안 된다. 기본 설정에서는 브로커가 메시지를 곧바로 다시 전달한다.
+     *   같은 실패가 끝없이 반복된다.
+     * - 끝나기 전에 서버가 멈춤: 확인 응답이 없으므로 브로커가 메시지를 큐에 되돌리고 다시 전달한다.
+     *   다시 전달하는 메시지에는 redelivered 표시가 붙는다.
      *
      * @param message 메시지 본문. 작업 id를 문자열로 받는다
+     * @param redelivered 브로커가 이 메시지를 다시 전달하는 것이면 true. 먼저 받은 쪽이 확인 응답 없이 끊겼다는 뜻이다
      */
     @RabbitListener(queues = [DubbingQueueConfig.DUBBING_JOB_QUEUE])
-    fun onJobMessage(message: String) {
+    fun onJobMessage(
+        @Payload message: String,
+        @Header(name = AmqpHeaders.REDELIVERED, required = false) redelivered: Boolean?,
+    ) {
+        val jobId = message.toLongOrNull()
+            ?: throw AmqpRejectAndDontRequeueException("작업 id가 아닌 메시지: ${message.take(MAX_LOGGED_MESSAGE_LENGTH)}")
         try {
-            val jobId = message.toLongOrNull()
-            if (jobId == null) {
-                log.warn("작업 id가 아닌 메시지를 버림: {}", message.take(MAX_LOGGED_MESSAGE_LENGTH))
-                return
-            }
-            // 같은 메시지가 두 번 오거나, 폴링이 먼저 가져갔거나, 작업이 삭제된 경우에는 null이다
-            val task = dubbingJobService.claim(jobId)
+            val task = dubbingJobService.claim(jobId, redelivered = redelivered == true)
             if (task == null) {
-                log.info("이미 처리했거나 없는 작업의 메시지를 버림: jobId={}", jobId)
+                // 같은 메시지가 두 번 왔거나, 폴링이 먼저 가져갔거나, 작업이 삭제된 경우다
+                log.info("처리할 수 없거나 이미 처리한 작업의 메시지를 버림: jobId={}", jobId)
                 return
             }
             process(task)
         } catch (e: Exception) {
-            log.error("메시지 처리 실패. 메시지를 버리고 폴링에 맡김: message={}", message.take(MAX_LOGGED_MESSAGE_LENGTH), e)
+            // 작업은 DB에 남아 있다. 폴링이 나중에 그 작업을 찾아 처리한다.
+            throw AmqpRejectAndDontRequeueException("메시지 처리 실패: jobId=$jobId", e)
         }
     }
 
