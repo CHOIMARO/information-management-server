@@ -1,6 +1,7 @@
 package io.github.qkqnfld.information_management.dubbing.application
 
 import io.github.qkqnfld.information_management.dubbing.infrastructure.AudioStorage
+import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobPublisher
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingQueueConfig
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsClient
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsErrorType
@@ -17,25 +18,29 @@ import org.springframework.stereotype.Component
 /**
  * 더빙 작업 처리기. 작업을 하나씩 가져와 합성하고 S3에 올린다.
  *
- * 작업을 시작하는 신호는 두 가지다 (메시지 큐 실습 3단계).
- * - 메시지: RabbitMQ 큐에서 작업 id를 받으면 그 작업을 처리한다 (onJobMessage). 평소의 처리는 모두 이쪽이다.
- *   일시적인 오류로 실패한 작업도 메시지로 다시 온다. 브로커의 대기 큐가 정해진 시간 뒤에 다시 전달한다.
- * - 폴링: 30초마다 DB를 조회한다 (processNext). 메시지가 빠져서 오래 멈춘 작업만 가져온다 (누락 보정).
- * 둘이 같은 작업을 함께 가져가지 못하게 DubbingJobService가 DB의 행 잠금으로 막는다.
+ * 처리는 모두 메시지가 시작시킨다 (메시지 큐 실습 4단계).
+ * - onJobMessage: RabbitMQ 큐에서 작업 id를 받으면 그 작업을 처리한다.
+ *   새 작업, 다시 시도할 작업, 서버가 멈춰서 되돌아온 작업이 모두 메시지로 온다.
+ * - republishStuckJobs: 30초마다 DB를 확인하는 점검이다. 작업을 직접 처리하지 않는다.
+ *   메시지가 빠져서 오래 멈춘 작업을 찾아 그 id를 큐에 다시 넣기만 한다.
+ *
+ * 점검이 필요한 이유: DB와 브로커는 한 트랜잭션으로 묶을 수 없다 (이중 쓰기 문제).
+ * "작업은 DB에 저장했는데 메시지는 보내지 못한" 경우가 생길 수 있다. 점검이 그 틈을 메운다.
  *
  * 처리 순서와 트랜잭션:
- * 1. 작업 가져오기 (짧은 트랜잭션 1, DubbingJobService.claim 또는 claimNext)
+ * 1. 작업 가져오기 (짧은 트랜잭션 1, DubbingJobService.claim)
  * 2. Typecast 합성 + S3 업로드 (트랜잭션 밖)
  * 3. 결과 기록 (짧은 트랜잭션 2, complete 또는 recordFailure)
  * 2번을 트랜잭션 밖에서 하는 이유: 트랜잭션은 DB 커넥션을 잡고 있다.
  * 수십 초 걸리는 외부 호출 동안 커넥션을 잡으면, 커넥션 풀(기본 10개)이 바닥나 다른 요청이 멈춘다.
  *
- * 메시지 쪽과 폴링 쪽이 각각 한 번에 한 작업만 처리한다.
- * 그래서 동시 합성은 최대 2건이고, Typecast 동시 요청 한도(Lite 5개)를 넘지 않는다.
+ * 한 서버는 한 번에 한 작업만 처리한다 (리스너의 소비자가 1개다).
+ * 그래서 Typecast 동시 요청 한도(Lite 5개)를 넘지 않는다.
  */
 @Component
 class DubbingJobWorker(
     private val dubbingJobService: DubbingJobService,
+    private val dubbingJobPublisher: DubbingJobPublisher,
     private val ttsClient: TtsClient,
     private val audioStorage: AudioStorage,
 ) {
@@ -43,17 +48,32 @@ class DubbingJobWorker(
     private val log = LoggerFactory.getLogger(DubbingJobWorker::class.java)
 
     /**
-     * 메시지가 빠져서 오래 멈춘 작업을 하나 꺼내 처리한다 (누락 보정).
+     * 점검: 메시지가 빠져서 오래 멈춘 작업을 찾아 그 id를 큐에 다시 넣는다. 작업을 직접 처리하지 않는다.
      * fixedDelay: 이전 실행이 끝난 뒤 지정한 시간(기본 30초)이 지나면 다시 실행한다.
-     * 테스트는 initial-delay를 길게 잡아 자동 실행을 막고, 이 메서드를 직접 부른다.
+     * 테스트는 initial-delay를 길게 잡아 자동 실행을 막고, 필요할 때 이 메서드를 직접 부른다.
+     *
+     * 이 점검은 "메시지가 빠진 작업"과 "큐에서 차례를 기다리는 작업"을 구분하지 못한다.
+     * 큐가 밀려서 작업이 오래 기다리면, 이미 메시지가 있는 작업의 id도 한 번 더 넣는다.
+     * 그래도 안전하다. 받는 쪽이 DB의 상태를 확인하고, 이미 가져간 작업의 메시지는 버린다.
+     * 중복까지 없애려면 "보낼 메시지"를 DB에 따로 기록해야 한다 (아웃박스 패턴).
      */
     @Scheduled(
         fixedDelayString = "\${dubbing.worker.fixed-delay-ms:30000}",
         initialDelayString = "\${dubbing.worker.initial-delay-ms:5000}",
     )
-    fun processNext() {
-        val task = dubbingJobService.claimNext() ?: return
-        process(task)
+    fun republishStuckJobs() {
+        val jobIds = dubbingJobService.findStuckJobIds()
+        if (jobIds.isEmpty()) return
+        log.warn("오래 멈춘 작업의 메시지를 다시 보냄: jobIds={}", jobIds)
+        for (jobId in jobIds) {
+            try {
+                dubbingJobPublisher.publish(jobId)
+            } catch (e: Exception) {
+                // 브로커에 접속할 수 없으면 남은 작업도 실패한다. 이번에는 그만두고 다음 점검에서 다시 보낸다.
+                log.warn("메시지를 다시 보내지 못함. 다음 점검에서 다시 시도: jobId={}, cause={}", jobId, e.toString())
+                return
+            }
+        }
     }
 
     /**
@@ -84,18 +104,18 @@ class DubbingJobWorker(
         try {
             val task = dubbingJobService.claim(jobId, redelivered = redelivered == true)
             if (task == null) {
-                // 같은 메시지가 두 번 왔거나, 폴링이 먼저 가져갔거나, 작업이 삭제된 경우다
+                // 같은 메시지가 두 번 왔거나, 다른 서버가 처리하는 중이거나, 작업이 삭제된 경우다
                 log.info("처리할 수 없거나 이미 처리한 작업의 메시지를 버림: jobId={}", jobId)
                 return
             }
             process(task)
         } catch (e: Exception) {
-            // 작업은 DB에 남아 있다. 폴링이 나중에 그 작업을 찾아 처리한다.
+            // 작업은 DB에 남아 있다. 점검이 나중에 그 작업의 메시지를 다시 보낸다.
             throw AmqpRejectAndDontRequeueException("메시지 처리 실패: jobId=$jobId", e)
         }
     }
 
-    /** 가져온 작업 하나를 합성하고 올린 뒤 결과를 기록한다. 폴링과 메시지 수신이 함께 쓴다. */
+    /** 가져온 작업 하나를 합성하고 올린 뒤 결과를 기록한다. */
     private fun process(task: DubbingTask) {
         try {
             val audio = ttsClient.synthesize(task.text, task.voice, task.speed)

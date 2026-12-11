@@ -71,7 +71,7 @@ class DubbingJobService(
      * - 메시지는 나갔는데 트랜잭션이 롤백되면, 없는 작업의 메시지가 큐에 남는다.
      *
      * 발행이 실패해도 예외를 내지 않는다. 작업은 이미 DB에 PENDING으로 저장되었다.
-     * 메시지가 없으면 Worker의 폴링이 나중에 그 작업을 찾아 처리한다 (dubbing.worker.pending-idle-seconds).
+     * 메시지가 빠진 작업은 Worker의 점검이 나중에 찾아 메시지를 다시 보낸다 (dubbing.worker.pending-idle-seconds).
      *
      * @param delayed true면 대기 큐에 넣는다. 정해진 시간 뒤에 작업 큐로 넘어간다 (다시 시도할 때)
      */
@@ -82,7 +82,7 @@ class DubbingJobService(
                     try {
                         if (delayed) dubbingJobPublisher.publishDelayed(jobId) else dubbingJobPublisher.publish(jobId)
                     } catch (e: Exception) {
-                        log.warn("작업 메시지 발행 실패. 폴링이 처리한다: jobId={}, delayed={}", jobId, delayed, e)
+                        log.warn("작업 메시지 발행 실패. 점검이 나중에 다시 보낸다: jobId={}, delayed={}", jobId, delayed, e)
                     }
                 }
             },
@@ -127,28 +127,29 @@ class DubbingJobService(
     // ==================== Worker 전용 ====================
 
     /**
-     * 폴링용. 메시지가 빠져서 오래 멈춘 작업 하나를 가져와 PROCESSING으로 바꾼다. 그런 작업이 없으면 null을 반환한다.
-     * 엔티티 대신 값 사본(DubbingTask)을 반환한다. Worker는 트랜잭션 밖에서 일하기 때문이다.
+     * 점검용. 메시지가 빠져서 오래 멈춘 작업의 id를 오래된 것부터 찾는다 (메시지 큐 실습 4단계).
+     * 찾기만 하고 상태는 바꾸지 않는다. Worker가 이 id들을 큐에 다시 넣는다.
      *
-     * 방금 접수한 작업과 다시 시도하려고 기다리는 작업은 가져오지 않는다. 그 작업들은 메시지가 시작시킨다.
+     * 방금 접수한 작업과 다시 시도하려고 기다리는 작업은 찾지 않는다. 그 작업들의 메시지는 이미 브로커에 있다.
+     * 한 번에 찾는 개수에 한도를 둔다. 브로커가 오래 꺼져 있었을 때 메시지를 한꺼번에 쏟아 넣지 않기 위해서다.
      */
-    @Transactional
-    fun claimNext(now: LocalDateTime = LocalDateTime.now()): DubbingTask? {
-        val job = dubbingJobRepository.findNextForProcessing(
+    fun findStuckJobIds(now: LocalDateTime = LocalDateTime.now()): List<Long> {
+        return dubbingJobRepository.findStuckJobIds(
             pendingIdleBefore = now.minusSeconds(pendingIdleSeconds),
             staleBefore = now.minusMinutes(staleAfterMinutes),
-        ) ?: return null
-        return startProcessing(job, now)
+            limit = REPUBLISH_BATCH_SIZE,
+        )
     }
 
     /**
      * 메시지로 받은 작업 id의 작업을 가져와 PROCESSING으로 바꾼다.
-     * 메시지는 신호일 뿐이고 기준은 DB의 상태다. 그래서 작업이 아직 PENDING일 때만 가져온다.
+     * 엔티티 대신 값 사본(DubbingTask)을 반환한다. Worker는 트랜잭션 밖에서 일하기 때문이다.
      *
-     * 예외: 브로커가 다시 전달한 메시지(redelivered)는 PROCESSING인 작업도 가져온다.
-     * 다시 전달되었다는 것은 그 메시지를 먼저 받은 서버가 확인 응답 없이 끊겼다는 뜻이다.
-     * 그 서버가 작업을 PROCESSING으로 바꾼 뒤에 멈췄다면, 지금 이어받지 않으면 작업이 오래 멈춘다.
-     * 드물게 먼저 받은 서버가 아직 살아 있을 수 있다. 그때는 같은 작업을 두 번 합성한다 (at-least-once).
+     * 메시지는 신호일 뿐이고 기준은 DB의 상태다. 그래서 작업이 PENDING일 때 가져온다.
+     * PROCESSING인 작업은 그 작업을 처리하던 서버가 멈췄다고 볼 수 있을 때만 가져온다.
+     * - 처리를 시작한 지 오래되었다 (dubbing.worker.stale-after-minutes). 점검이 다시 보낸 메시지가 이 경우다.
+     * - 브로커가 다시 전달한 메시지다 (redelivered). 그 메시지를 먼저 받은 서버가 확인 응답 없이 끊겼다는 뜻이다.
+     *   드물게 먼저 받은 서버가 아직 살아 있을 수 있다. 그때는 같은 작업을 두 번 합성한다 (at-least-once).
      *
      * @param redelivered 브로커가 다시 전달한 메시지인지
      * @return 가져온 작업의 사본. 작업이 없거나 이미 다른 쪽이 가져갔으면 null (그 메시지는 버려도 된다)
@@ -158,7 +159,7 @@ class DubbingJobService(
         val job = if (redelivered) {
             dubbingJobRepository.findUnfinishedByIdForUpdate(jobId)
         } else {
-            dubbingJobRepository.findPendingByIdForUpdate(jobId)
+            dubbingJobRepository.findClaimableByIdForUpdate(jobId, staleBefore = now.minusMinutes(staleAfterMinutes))
         } ?: return null
         if (job.status == DubbingJobStatus.PROCESSING) {
             log.warn("처리 도중 끊긴 작업을 이어받음: jobId={}, attempts={}", jobId, job.attempts)
@@ -232,6 +233,11 @@ class DubbingJobService(
             ?.takeIf { job.status == DubbingJobStatus.COMPLETED }
             ?.let { audioStorage.createDownloadUrl(it) }
         return DubbingJobResult(job = job, audioUrl = audioUrl)
+    }
+
+    companion object {
+        /** 점검 한 번에 메시지를 다시 보내는 작업의 최대 개수. */
+        private const val REPUBLISH_BATCH_SIZE = 20
     }
 }
 

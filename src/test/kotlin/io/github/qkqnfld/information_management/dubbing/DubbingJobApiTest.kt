@@ -27,6 +27,7 @@ import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.data.repository.findByIdOrNull
 import org.springframework.http.MediaType
+import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.mock.web.MockMultipartFile
 import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.web.servlet.MockMvc
@@ -39,18 +40,16 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.header
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
-import java.time.LocalDateTime
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNull
 
 /**
  * 더빙 작업 API 통합 테스트.
  * TTS 업체(TtsClient), S3(AudioStorage), 메시지 큐(DubbingJobPublisher)만 가짜로 바꾼다.
  * 실제 브로커로 메시지가 가는지는 DubbingJobMessagingTest가 따로 검증한다.
- * Worker는 자동 실행을 막아 두고(test application.properties), processNext()를 직접 불러 처리 시점을 통제한다.
- * 폴링은 원래 오래 멈춘 작업만 가져온다. 테스트 설정은 그 기준을 0초로 두어 방금 만든 작업도 가져오게 한다.
+ * Worker의 점검은 자동 실행을 막아 둔다(test application.properties).
+ * 테스트는 리스너 메서드(onJobMessage)를 직접 불러 처리 시점을 통제한다.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -71,6 +70,9 @@ class DubbingJobApiTest {
     @Autowired
     private lateinit var dubbingJobRepository: DubbingJobRepository
 
+    @Autowired
+    private lateinit var jdbcTemplate: JdbcTemplate
+
     @MockitoBean
     private lateinit var ttsClient: TtsClient
 
@@ -83,8 +85,8 @@ class DubbingJobApiTest {
     private lateinit var token: String
 
     /**
-     * Worker는 회원과 상관없이 가장 오래된 작업부터 꺼낸다.
-     * 이전 테스트가 남긴 작업이 먼저 꺼내지지 않게 테스트마다 작업 테이블을 비운다.
+     * 점검은 회원과 상관없이 오래 멈춘 작업을 모두 찾는다.
+     * 이전 테스트가 남긴 작업이 섞이지 않게 테스트마다 작업 테이블을 비운다.
      */
     @BeforeEach
     fun setUp() {
@@ -131,16 +133,6 @@ class DubbingJobApiTest {
         val jobId = createJobId("""{"text":"중복 메시지","presetVoice":"SEOHYEON"}""")
 
         worker.onJobMessage(jobId.toString(), false)
-        worker.onJobMessage(jobId.toString(), false)
-
-        verify(ttsClient, times(1)).synthesize(any(), any(), any())
-    }
-
-    @Test
-    fun `폴링이 먼저 처리한 작업의 메시지는 버린다`() {
-        val jobId = createJobId("""{"text":"폴링이 먼저","presetVoice":"SEOHYEON"}""")
-
-        worker.processNext()
         worker.onJobMessage(jobId.toString(), false)
 
         verify(ttsClient, times(1)).synthesize(any(), any(), any())
@@ -228,22 +220,67 @@ class DubbingJobApiTest {
             .andExpect(jsonPath("$.status").value("PROCESSING"))
     }
 
-    // ==================== 폴링 ====================
+    // ==================== 점검 (빠진 메시지 다시 보내기) ====================
 
     @Test
-    fun `폴링은 대기 시간이 지나지 않은 작업을 가져가지 않는다`() {
+    fun `점검은 방금 접수한 작업의 메시지를 다시 보내지 않는다`() {
         val jobId = createJobId("""{"text":"방금 접수","presetVoice":"SEOHYEON"}""")
 
-        // 테스트 설정의 기준은 0초다. 그래서 "지금"을 접수 이전으로 주어, 아직 기준 시간이 지나지 않은 상황을 만든다.
-        assertNull(dubbingJobService.claimNext(now = LocalDateTime.now().minusMinutes(1)))
-        assertEquals(jobId, dubbingJobService.claimNext()?.jobId)
+        worker.republishStuckJobs()
+
+        // 접수할 때 보낸 1번뿐이다
+        verify(dubbingJobPublisher, times(1)).publish(jobId)
     }
+
+    @Test
+    fun `점검은 오래 멈춘 PENDING 작업의 메시지를 다시 보낸다`() {
+        val jobId = createJobId("""{"text":"메시지가 빠진 작업","presetVoice":"SEOHYEON"}""")
+        // 접수한 지 2분이 지났는데 아무도 처리하지 않은 상황을 만든다 (기준은 60초)
+        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '2 minutes' where id = ?", jobId)
+
+        worker.republishStuckJobs()
+
+        // 접수할 때 1번 + 점검이 1번
+        verify(dubbingJobPublisher, times(2)).publish(jobId)
+    }
+
+    @Test
+    fun `점검은 다시 시도하려고 기다리는 작업의 메시지를 다시 보내지 않는다`() {
+        whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
+        val jobId = createJobId("""{"text":"재시도 대기 중","presetVoice":"SEOHYEON"}""")
+        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '2 minutes' where id = ?", jobId)
+        // 방금 한 번 실패했다. 대기 큐에 이 작업의 메시지가 있다.
+        worker.onJobMessage(jobId.toString(), false)
+
+        worker.republishStuckJobs()
+
+        verify(dubbingJobPublisher, times(1)).publish(jobId)
+    }
+
+    @Test
+    fun `점검은 오래 멈춘 PROCESSING 작업의 메시지를 다시 보내고 받는 쪽이 이어받는다`() {
+        val jobId = createJobId("""{"text":"처리 도중 멈춤","presetVoice":"SEOHYEON"}""")
+        dubbingJobService.claim(jobId, redelivered = false)
+        // 처리를 시작한 지 6분이 지난 상황을 만든다 (기준은 5분)
+        jdbcTemplate.update("update dubbing_jobs set started_at = started_at - interval '6 minutes' where id = ?", jobId)
+
+        worker.republishStuckJobs()
+        verify(dubbingJobPublisher, times(2)).publish(jobId)
+
+        // 점검이 보낸 메시지는 다시 전달된 메시지가 아니다. 그래도 오래 멈춘 작업이므로 이어받는다.
+        worker.onJobMessage(jobId.toString(), false)
+        assertEquals(2, dubbingJobRepository.findByIdOrNull(jobId)?.attempts)
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("COMPLETED"))
+    }
+
+    // ==================== 처리 결과 ====================
 
     @Test
     fun `Worker가 처리하면 COMPLETED가 되고 다운로드 URL이 생긴다`() {
         val jobId = createJobId("""{"text":"안녕하세요","presetVoice":"SEOHYEON"}""")
 
-        worker.processNext()
+        worker.onJobMessage(jobId.toString(), false)
 
         verify(ttsClient).synthesize("안녕하세요", TtsVoice.Preset(PresetVoice.SEOHYEON), 1.0)
         verify(audioStorage).upload(argThat { startsWith("dubbings/") && endsWith("/$jobId.mp3") }, any(), eq("audio/mpeg"))
@@ -259,7 +296,7 @@ class DubbingJobApiTest {
         val voiceId = registerVoice("uc_my_voice")
         val jobId = createJobId("""{"text":"내 목소리 테스트","customVoiceId":$voiceId}""")
 
-        worker.processNext()
+        worker.onJobMessage(jobId.toString(), false)
 
         verify(ttsClient).synthesize("내 목소리 테스트", TtsVoice.Custom("uc_my_voice"), 1.0)
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
@@ -291,7 +328,7 @@ class DubbingJobApiTest {
     fun `속도를 보내면 그 배율로 합성하고 응답에 담는다`() {
         val jobId = createJobId("""{"text":"빠르게","presetVoice":"JINWOO","speed":1.35}""")
 
-        worker.processNext()
+        worker.onJobMessage(jobId.toString(), false)
 
         verify(ttsClient).synthesize("빠르게", TtsVoice.Preset(PresetVoice.JINWOO), 1.35)
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
@@ -332,12 +369,12 @@ class DubbingJobApiTest {
         whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
         val jobId = createJobId("""{"text":"재시도","presetVoice":"SEOHYEON"}""")
 
-        worker.processNext()
+        worker.onJobMessage(jobId.toString(), false)
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("PENDING"))
 
-        worker.processNext()
-        worker.processNext()
+        worker.onJobMessage(jobId.toString(), false)
+        worker.onJobMessage(jobId.toString(), false)
 
         verify(ttsClient, times(3)).synthesize(any(), any(), any())
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
@@ -350,7 +387,7 @@ class DubbingJobApiTest {
         whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.INVALID_INPUT, "422"))
         val jobId = createJobId("""{"text":"입력 오류","presetVoice":"SEOHYEON"}""")
 
-        worker.processNext()
+        worker.onJobMessage(jobId.toString(), false)
 
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("FAILED"))
@@ -361,7 +398,7 @@ class DubbingJobApiTest {
         whenever(audioStorage.upload(any(), any(), any())).thenThrow(RuntimeException("S3 down"))
         val jobId = createJobId("""{"text":"업로드 실패","presetVoice":"SEOHYEON"}""")
 
-        worker.processNext()
+        worker.onJobMessage(jobId.toString(), false)
 
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("PENDING"))
@@ -373,7 +410,7 @@ class DubbingJobApiTest {
         val jobId = createJobId("""{"text":"삭제될 목소리","customVoiceId":$voiceId}""")
         mockMvc.perform(delete("/voices/$voiceId").authed()).andExpect(status().isNoContent)
 
-        worker.processNext()
+        worker.onJobMessage(jobId.toString(), false)
 
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("FAILED"))
@@ -405,7 +442,7 @@ class DubbingJobApiTest {
     @Test
     fun `작업을 삭제하면 S3 파일도 지우고 다시 조회하면 404다`() {
         val jobId = createJobId("""{"text":"삭제 테스트","presetVoice":"SEOHYEON"}""")
-        worker.processNext()
+        worker.onJobMessage(jobId.toString(), false)
 
         mockMvc.perform(delete("/dubbing-jobs/$jobId").authed())
             .andExpect(status().isNoContent)

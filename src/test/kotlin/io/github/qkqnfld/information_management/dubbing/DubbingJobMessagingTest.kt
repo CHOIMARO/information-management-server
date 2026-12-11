@@ -1,5 +1,7 @@
 package io.github.qkqnfld.information_management.dubbing
 
+import io.github.qkqnfld.information_management.dubbing.application.DubbingJobWorker
+import io.github.qkqnfld.information_management.dubbing.domain.DubbingJob
 import io.github.qkqnfld.information_management.dubbing.domain.DubbingJobStatus
 import io.github.qkqnfld.information_management.dubbing.domain.PresetVoice
 import io.github.qkqnfld.information_management.dubbing.infrastructure.AudioStorage
@@ -22,6 +24,7 @@ import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
 import org.springframework.data.repository.findByIdOrNull
 import org.springframework.http.MediaType
+import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
 import org.springframework.test.context.bean.override.mockito.MockitoBean
@@ -44,7 +47,7 @@ import kotlin.test.assertNotNull
  *
  * 브로커는 Testcontainers가 컨테이너로 띄운다 (Docker 필요). 로컬의 compose 브로커와는 별개다.
  *
- * 폴링은 테스트 설정에서 꺼져 있다 (initial-delay 1시간).
+ * 작업을 처리하는 길은 리스너뿐이다.
  * 그래서 이 테스트에서 작업이 COMPLETED가 되면, 메시지를 받아서 처리한 것이다.
  */
 @SpringBootTest
@@ -62,6 +65,12 @@ class DubbingJobMessagingTest {
 
     @Autowired
     private lateinit var dubbingJobRepository: DubbingJobRepository
+
+    @Autowired
+    private lateinit var worker: DubbingJobWorker
+
+    @Autowired
+    private lateinit var jdbcTemplate: JdbcTemplate
 
     @MockitoBean
     private lateinit var ttsClient: TtsClient
@@ -104,6 +113,19 @@ class DubbingJobMessagingTest {
         awaitCompleted(jobId)
         verify(ttsClient, times(2)).synthesize(any(), any(), any())
         assertEquals(2, dubbingJobRepository.findByIdOrNull(jobId)?.attempts)
+    }
+
+    @Test
+    fun `메시지가 빠진 작업은 점검이 메시지를 다시 보내서 처리된다`() {
+        // 작업은 DB에 저장되었는데 메시지는 나가지 못한 상황을 만든다 (저장 직후 서버가 멈춘 경우와 같다)
+        val job = dubbingJobRepository.save(
+            DubbingJob(memberId = testMembers.newMemberId(), text = "메시지 없이 저장", presetVoice = PresetVoice.SEOHYEON),
+        )
+        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '2 minutes' where id = ?", job.id)
+
+        worker.republishStuckJobs()
+
+        awaitCompleted(job.id)
     }
 
     @Test
