@@ -1,7 +1,7 @@
 package io.github.qkqnfld.information_management.dubbing.application
 
+import io.github.qkqnfld.information_management.common.messaging.MessagePublisher
 import io.github.qkqnfld.information_management.dubbing.infrastructure.AudioStorage
-import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobPublisher
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingQueueConfig
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsClient
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsErrorType
@@ -18,14 +18,16 @@ import org.springframework.stereotype.Component
 /**
  * 더빙 작업 처리기. 작업을 하나씩 가져와 합성하고 S3에 올린다.
  *
- * 처리는 모두 메시지가 시작시킨다 (메시지 큐 실습 4단계).
+ * 처리는 모두 메시지가 시작시킨다.
  * - onJobMessage: RabbitMQ 큐에서 작업 id를 받으면 그 작업을 처리한다.
  *   새 작업, 다시 시도할 작업, 서버가 멈춰서 되돌아온 작업이 모두 메시지로 온다.
  * - republishStuckJobs: 30초마다 DB를 확인하는 점검이다. 작업을 직접 처리하지 않는다.
- *   메시지가 빠져서 오래 멈춘 작업을 찾아 그 id를 큐에 다시 넣기만 한다.
+ *   오래 멈춘 작업을 찾아 그 id를 큐에 다시 넣기만 한다.
  *
- * 점검이 필요한 이유: DB와 브로커는 한 트랜잭션으로 묶을 수 없다 (이중 쓰기 문제).
- * "작업은 DB에 저장했는데 메시지는 보내지 못한" 경우가 생길 수 있다. 점검이 그 틈을 메운다.
+ * 메시지를 보내는 일은 보낼 편지함(Outbox)이 맡는다 (메시지 큐 실습 5단계).
+ * DubbingJobService가 작업을 저장하거나 되돌릴 때 메시지를 같은 트랜잭션으로 저장한다.
+ * 그래서 "작업은 DB에 저장했는데 메시지는 보내지 못한" 경우가 생기지 않는다.
+ * 점검은 그 뒤에 생기는 문제의 마지막 안전망으로 남는다.
  *
  * 처리 순서와 트랜잭션:
  * 1. 작업 가져오기 (짧은 트랜잭션 1, DubbingJobService.claim)
@@ -40,7 +42,7 @@ import org.springframework.stereotype.Component
 @Component
 class DubbingJobWorker(
     private val dubbingJobService: DubbingJobService,
-    private val dubbingJobPublisher: DubbingJobPublisher,
+    private val messagePublisher: MessagePublisher,
     private val ttsClient: TtsClient,
     private val audioStorage: AudioStorage,
 ) {
@@ -48,14 +50,16 @@ class DubbingJobWorker(
     private val log = LoggerFactory.getLogger(DubbingJobWorker::class.java)
 
     /**
-     * 점검: 메시지가 빠져서 오래 멈춘 작업을 찾아 그 id를 큐에 다시 넣는다. 작업을 직접 처리하지 않는다.
+     * 점검: 오래 멈춘 작업을 찾아 그 id를 큐에 다시 넣는다. 작업을 직접 처리하지 않는다.
      * fixedDelay: 이전 실행이 끝난 뒤 지정한 시간(기본 30초)이 지나면 다시 실행한다.
      * 테스트는 initial-delay를 길게 잡아 자동 실행을 막고, 필요할 때 이 메서드를 직접 부른다.
      *
-     * 이 점검은 "메시지가 빠진 작업"과 "큐에서 차례를 기다리는 작업"을 구분하지 못한다.
-     * 큐가 밀려서 작업이 오래 기다리면, 이미 메시지가 있는 작업의 id도 한 번 더 넣는다.
+     * 보낼 편지함을 거치지 않고 브로커로 바로 보낸다. 이 점검은 DB의 상태를 바꾸지 않는다.
+     * 그래서 메시지와 함께 저장할 변경이 없다. 보내지 못해도 다음 점검이 다시 보낸다.
+     *
+     * 이 점검은 "메시지가 사라진 작업"과 "큐에서 차례를 기다리는 작업"을 구분하지 못한다.
+     * 큐가 기준 시간보다 오래 밀리면, 이미 메시지가 있는 작업의 id도 한 번 더 넣는다.
      * 그래도 안전하다. 받는 쪽이 DB의 상태를 확인하고, 이미 가져간 작업의 메시지는 버린다.
-     * 중복까지 없애려면 "보낼 메시지"를 DB에 따로 기록해야 한다 (아웃박스 패턴).
      */
     @Scheduled(
         fixedDelayString = "\${dubbing.worker.fixed-delay-ms:30000}",
@@ -67,7 +71,7 @@ class DubbingJobWorker(
         log.warn("오래 멈춘 작업의 메시지를 다시 보냄: jobIds={}", jobIds)
         for (jobId in jobIds) {
             try {
-                dubbingJobPublisher.publish(jobId)
+                messagePublisher.publish(DubbingQueueConfig.DUBBING_JOB_QUEUE, jobId.toString())
             } catch (e: Exception) {
                 // 브로커에 접속할 수 없으면 남은 작업도 실패한다. 이번에는 그만두고 다음 점검에서 다시 보낸다.
                 log.warn("메시지를 다시 보내지 못함. 다음 점검에서 다시 시도: jobId={}, cause={}", jobId, e.toString())
@@ -83,7 +87,7 @@ class DubbingJobWorker(
      * 이 메서드가 어떻게 끝나는지에 따라 브로커가 메시지를 다르게 다룬다.
      * - 정상 종료: Spring이 확인 응답(ack)을 보낸다. 브로커가 메시지를 지운다.
      *   합성이 실패한 경우도 정상 종료다. 실패는 DB에 기록했다.
-     *   다시 시도할 작업이면 DubbingJobService가 대기 큐에 새 메시지를 넣었다.
+     *   다시 시도할 작업이면 DubbingJobService가 대기 큐로 갈 새 메시지를 보낼 편지함에 넣었다.
      * - AmqpRejectAndDontRequeueException: Spring이 메시지를 거절한다 (큐에 다시 넣지 않는다).
      *   브로커가 그 메시지를 DLQ로 옮긴다. 이 메시지를 처리할 수 없을 때 쓴다 (작업 id가 아닌 본문, DB 장애 등).
      *   다른 예외를 그대로 내보내면 안 된다. 기본 설정에서는 브로커가 메시지를 곧바로 다시 전달한다.

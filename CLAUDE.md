@@ -49,19 +49,28 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   main을 '대체'하므로 main에 필수 속성을 추가하면 테스트 쪽에도 같이 추가해야 한다.
 - 더빙(dubbing 도메인): Typecast TTS(TtsClient 인터페이스 → TypecastTtsClient)로 AI 목소리(PresetVoice, 앱 목록 순서 = 선언 순서)와
   내 목소리(CustomVoice, 회원당 1개, 복제 동의 필수, 업체 voice_id는 앱에 노출 금지)를 합성한다.
-  POST /dubbing-jobs는 202로 접수만 하고, 커밋 뒤에 작업 id를 RabbitMQ 큐(dubbing.jobs)에 넣는다 (DubbingJobPublisher).
+  POST /dubbing-jobs는 202로 접수만 하고, 작업과 같은 트랜잭션으로 작업 id를 보낼 편지함에 저장한다 (Outbox.add, 아래 '메시지 발행').
+  커밋 뒤에 전달자(OutboxRelay)가 그 메시지를 RabbitMQ 큐(dubbing.jobs)로 보낸다.
   DubbingJobWorker의 리스너(@RabbitListener onJobMessage)가 메시지를 받아
   트랜잭션 밖에서 합성 → S3 업로드 → 조회 시 presigned URL. 기준은 DB의 상태이고 메시지는 신호다
   (DubbingJobService.claim이 행을 잠그고 상태를 확인한다). 일시적인 실패는 대기 큐(dubbing.jobs.wait, TTL)를 거쳐 다시 시도하고,
-  처리할 수 없는 메시지는 DLQ(dubbing.jobs.dlq)로 간다. 메시지가 빠진 작업은 점검(@Scheduled republishStuckJobs)이 메시지를 다시 보낸다.
+  처리할 수 없는 메시지는 DLQ(dubbing.jobs.dlq)로 간다. 재시도 메시지도 보낼 편지함을 거친다.
+  오래 멈춘 작업(PENDING 5분, PROCESSING 5분)은 점검(@Scheduled republishStuckJobs)이 메시지를 브로커로 바로 다시 보낸다 (마지막 안전망).
   로컬 브로커: `docker compose --profile mq up -d rabbitmq` (5672, 관리 화면 15672). 큐의 인자를 바꾸면 브로커의 기존 큐를 먼저 지운다.
   속도는 배율(speed 0.5~2.0, Typecast audio_tempo),
   글자 수는 200자. 더빙 시트 선택지(목소리·속도 버튼·글자 수)는 공개 API GET /dubbing-options가 준다.
   키는 환경변수(TYPECAST_API_KEY, AWS_S3_BUCKET),
-  AWS 권한은 IAM 역할/기본 자격 증명 체인. 테스트는 TtsClient·AudioStorage·DubbingJobPublisher를 @MockitoBean으로 대체하고
-  리스너 메서드 onJobMessage()를 직접 호출한다 (리스너 자동 시작은 테스트 설정에서 끈다).
+  AWS 권한은 IAM 역할/기본 자격 증명 체인. 테스트는 TtsClient·AudioStorage·MessagePublisher를 @MockitoBean으로 대체하고
+  리스너 메서드 onJobMessage()를 직접 호출한다 (리스너 자동 시작과 전달자는 테스트 설정에서 끈다).
+  서비스가 보낸 메시지는 outbox_messages 행으로 확인한다.
   진짜 브로커를 거치는 흐름은 DubbingJobMessagingTest(Testcontainers RabbitMQ)가 검증한다.
   설정 가이드 `docs/s3-setup.md`, 남은 작업 `docs/dubbing-todo.md`.
+- 메시지 발행(`common/messaging/`, 아웃박스 패턴): 도메인의 상태 변경과 함께 나가는 메시지는 브로커로 바로 보내지 않는다.
+  Service가 Outbox.add(목적지, 본문)로 outbox_messages에 저장한다. 부르는 쪽의 트랜잭션이 필수다 (Propagation.MANDATORY).
+  OutboxRelay가 커밋 직후(@TransactionalEventListener, 다른 스레드)와 10초 주기(@Scheduled, for update skip locked)로
+  MessagePublisher(인터페이스 → RabbitMessagePublisher)를 통해 보내고 published_at을 기록한다.
+  전달 보장은 "최소 한 번"이다. 받는 쪽은 같은 메시지를 두 번 받아도 한 번만 처리해야 한다.
+  보낸 행을 지우는 정리 배치는 아직 없다. 테스트는 OutboxRelay.relay()를 직접 부른다 (`OutboxTest`).
 
 ## 아키텍처: 실용형 레이어드 (선택적 Facade)
 
@@ -71,6 +80,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 ```
 common/
 ├── exception/        # NotFoundException 등 도메인 예외의 공통 부모
+├── messaging/        # MessagePublisher(브로커 발행), Outbox·OutboxRelay(아웃박스 패턴)
 └── presentation/     # ErrorResponse, GlobalExceptionHandler (횡단 관심사)
 memo/
 ├── presentation/     # ~Controller, ~Request/~Response DTO

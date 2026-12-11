@@ -1,5 +1,8 @@
 package io.github.qkqnfld.information_management.dubbing
 
+import io.github.qkqnfld.information_management.common.messaging.OutboxMessage
+import io.github.qkqnfld.information_management.common.messaging.OutboxMessageRepository
+import io.github.qkqnfld.information_management.common.messaging.OutboxRelay
 import io.github.qkqnfld.information_management.dubbing.application.DubbingJobWorker
 import io.github.qkqnfld.information_management.dubbing.domain.DubbingJob
 import io.github.qkqnfld.information_management.dubbing.domain.DubbingJobStatus
@@ -40,8 +43,8 @@ import kotlin.test.assertNotNull
 /**
  * 더빙 작업 메시지 흐름 통합 테스트 (메시지 큐 실습).
  *
- * 다른 테스트는 메시지 발행을 가짜로 바꾸고 리스너를 꺼 둔다. 이 테스트만 진짜 RabbitMQ를 쓴다.
- * 그래서 "작업 접수 → 메시지 발행 → 리스너 수신 → 작업 처리"가 실제로 이어지는지 확인한다.
+ * 다른 테스트는 브로커 없이 돈다 (전달자와 리스너를 꺼 둔다). 이 테스트만 진짜 RabbitMQ를 쓴다.
+ * 그래서 "작업 접수 → 보낼 편지함 → 전달자 → 브로커 → 리스너 수신 → 작업 처리"가 실제로 이어지는지 확인한다.
  * 브로커가 하는 일(대기 큐에서 작업 큐로 옮기기, 거절한 메시지를 DLQ로 옮기기)도 여기서만 확인할 수 있다.
  * TTS 업체(TtsClient)와 S3(AudioStorage)는 여기서도 가짜다.
  *
@@ -68,6 +71,12 @@ class DubbingJobMessagingTest {
 
     @Autowired
     private lateinit var worker: DubbingJobWorker
+
+    @Autowired
+    private lateinit var outboxRelay: OutboxRelay
+
+    @Autowired
+    private lateinit var outboxMessageRepository: OutboxMessageRepository
 
     @Autowired
     private lateinit var jdbcTemplate: JdbcTemplate
@@ -116,12 +125,30 @@ class DubbingJobMessagingTest {
     }
 
     @Test
-    fun `메시지가 빠진 작업은 점검이 메시지를 다시 보내서 처리된다`() {
-        // 작업은 DB에 저장되었는데 메시지는 나가지 못한 상황을 만든다 (저장 직후 서버가 멈춘 경우와 같다)
+    fun `바로 보내지 못한 메시지는 전달자의 주기 실행이 보내서 처리된다`() {
+        // 커밋 직후에 서버가 멈춰서 메시지를 바로 보내지 못한 상황을 만든다.
+        // 작업과 메시지를 리포지토리로 직접 저장한다. 이벤트가 없으므로 커밋 직후 전달이 시작되지 않는다.
         val job = dubbingJobRepository.save(
-            DubbingJob(memberId = testMembers.newMemberId(), text = "메시지 없이 저장", presetVoice = PresetVoice.SEOHYEON),
+            DubbingJob(memberId = testMembers.newMemberId(), text = "편지함에 남은 메시지", presetVoice = PresetVoice.SEOHYEON),
         )
-        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '2 minutes' where id = ?", job.id)
+        val message = outboxMessageRepository.save(
+            OutboxMessage(destination = DubbingQueueConfig.DUBBING_JOB_QUEUE, payload = job.id.toString()),
+        )
+
+        outboxRelay.relay()
+
+        awaitCompleted(job.id)
+        assertNotNull(outboxMessageRepository.findByIdOrNull(message.id)?.publishedAt, "보낸 메시지에 표시가 없다")
+    }
+
+    @Test
+    fun `메시지가 사라진 작업은 점검이 메시지를 다시 보내서 처리된다`() {
+        // 브로커로 나간 메시지가 처리되지 못하고 사라진 상황을 만든다. 작업만 있고 메시지는 어디에도 없다.
+        val job = dubbingJobRepository.save(
+            DubbingJob(memberId = testMembers.newMemberId(), text = "메시지 없이 남은 작업", presetVoice = PresetVoice.SEOHYEON),
+        )
+        // 접수한 지 6분이 지난 상황을 만든다 (기준은 5분)
+        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '6 minutes' where id = ?", job.id)
 
         worker.republishStuckJobs()
 
@@ -176,7 +203,7 @@ class DubbingJobMessagingTest {
         /**
          * 컨테이너의 포트는 실행할 때마다 달라진다.
          * 그래서 Spring 컨텍스트를 만들기 전에 접속 설정을 컨테이너의 실제 값으로 바꾼다.
-         * 리스너도 이 테스트에서만 켠다 (테스트용 properties의 기본값은 꺼짐).
+         * 리스너와 커밋 직후 전달도 이 테스트에서만 켠다 (테스트용 properties의 기본값은 꺼짐).
          */
         @JvmStatic
         @DynamicPropertySource
@@ -186,6 +213,7 @@ class DubbingJobMessagingTest {
             registry.add("spring.rabbitmq.username") { rabbit.adminUsername }
             registry.add("spring.rabbitmq.password") { rabbit.adminPassword }
             registry.add("spring.rabbitmq.listener.simple.auto-startup") { true }
+            registry.add("outbox.relay.immediate") { true }
             registry.add("dubbing.queue.retry-delay-ms") { RETRY_DELAY_MS }
         }
     }

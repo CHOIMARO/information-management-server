@@ -1,5 +1,6 @@
 package io.github.qkqnfld.information_management.dubbing.application
 
+import io.github.qkqnfld.information_management.common.messaging.Outbox
 import io.github.qkqnfld.information_management.dubbing.domain.CustomVoiceNotFoundException
 import io.github.qkqnfld.information_management.dubbing.domain.DubbingJob
 import io.github.qkqnfld.information_management.dubbing.domain.DubbingJobNotFoundException
@@ -7,8 +8,8 @@ import io.github.qkqnfld.information_management.dubbing.domain.DubbingJobStatus
 import io.github.qkqnfld.information_management.dubbing.domain.PresetVoice
 import io.github.qkqnfld.information_management.dubbing.infrastructure.AudioStorage
 import io.github.qkqnfld.information_management.dubbing.infrastructure.CustomVoiceRepository
-import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobPublisher
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobRepository
+import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingQueueConfig
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsVoice
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
@@ -17,8 +18,6 @@ import org.springframework.data.domain.Pageable
 import org.springframework.data.repository.findByIdOrNull
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
-import org.springframework.transaction.support.TransactionSynchronization
-import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.time.LocalDateTime
 
 /**
@@ -32,10 +31,10 @@ class DubbingJobService(
     private val dubbingJobRepository: DubbingJobRepository,
     private val customVoiceRepository: CustomVoiceRepository,
     private val audioStorage: AudioStorage,
-    private val dubbingJobPublisher: DubbingJobPublisher,
+    private val outbox: Outbox,
     @Value("\${dubbing.worker.max-attempts:3}") private val maxAttempts: Int,
     @Value("\${dubbing.worker.stale-after-minutes:5}") private val staleAfterMinutes: Long,
-    @Value("\${dubbing.worker.pending-idle-seconds:60}") private val pendingIdleSeconds: Long,
+    @Value("\${dubbing.worker.pending-idle-seconds:300}") private val pendingIdleSeconds: Long,
 ) {
 
     private val log = LoggerFactory.getLogger(DubbingJobService::class.java)
@@ -46,8 +45,9 @@ class DubbingJobService(
      * 더빙 작업을 PENDING 상태로 접수한다. 실제 처리는 Worker가 나중에 한다.
      * 내 목소리를 지정했다면 그 목소리의 주인인지 먼저 확인한다.
      *
-     * 접수한 작업의 id를 메시지 큐에도 넣는다 (메시지 큐 실습).
-     * Worker가 그 메시지를 받아 바로 처리를 시작한다. 메시지는 트랜잭션이 커밋된 뒤에 보낸다.
+     * 접수한 작업의 id를 보낼 편지함(Outbox)에 넣는다 (메시지 큐 실습 5단계).
+     * 작업과 메시지를 같은 트랜잭션으로 저장한다. 그래서 "작업은 있는데 메시지가 없는" 경우가 생기지 않는다.
+     * 커밋된 뒤에 전달자(OutboxRelay)가 그 메시지를 작업 큐로 보내고, Worker가 받아서 처리를 시작한다.
      */
     @Transactional
     fun create(memberId: Long, text: String, presetVoice: PresetVoice?, customVoiceId: Long?, speed: Double): DubbingJobResult {
@@ -58,35 +58,9 @@ class DubbingJobService(
         val job = dubbingJobRepository.save(
             DubbingJob(memberId = memberId, text = text, presetVoice = presetVoice, customVoiceId = customVoiceId, speed = speed),
         )
-        publishAfterCommit(job.id)
+        // 메시지에는 id만 담는다. 작업의 내용과 상태는 DB(dubbing_jobs)가 가진다.
+        outbox.add(DubbingQueueConfig.DUBBING_JOB_QUEUE, job.id.toString())
         return DubbingJobResult(job = job, audioUrl = null)
-    }
-
-    /**
-     * 지금 트랜잭션이 커밋된 뒤에 작업 id를 큐에 넣는다.
-     *
-     * 커밋 전에 보내면 안 되는 이유는 두 가지다.
-     * - 받는 쪽이 메시지를 먼저 받으면, 아직 커밋되지 않은 작업을 DB에서 찾지 못한다.
-     *   실제로 20건 중 1건을 받는 쪽이 놓쳤다.
-     * - 메시지는 나갔는데 트랜잭션이 롤백되면, 없는 작업의 메시지가 큐에 남는다.
-     *
-     * 발행이 실패해도 예외를 내지 않는다. 작업은 이미 DB에 PENDING으로 저장되었다.
-     * 메시지가 빠진 작업은 Worker의 점검이 나중에 찾아 메시지를 다시 보낸다 (dubbing.worker.pending-idle-seconds).
-     *
-     * @param delayed true면 대기 큐에 넣는다. 정해진 시간 뒤에 작업 큐로 넘어간다 (다시 시도할 때)
-     */
-    private fun publishAfterCommit(jobId: Long, delayed: Boolean = false) {
-        TransactionSynchronizationManager.registerSynchronization(
-            object : TransactionSynchronization {
-                override fun afterCommit() {
-                    try {
-                        if (delayed) dubbingJobPublisher.publishDelayed(jobId) else dubbingJobPublisher.publish(jobId)
-                    } catch (e: Exception) {
-                        log.warn("작업 메시지 발행 실패. 점검이 나중에 다시 보낸다: jobId={}, delayed={}", jobId, delayed, e)
-                    }
-                }
-            },
-        )
     }
 
     /** 내 작업 단건 조회. 남의 작업은 존재하더라도 404로 응답한다 (리소스 존재 은닉). */
@@ -127,11 +101,15 @@ class DubbingJobService(
     // ==================== Worker 전용 ====================
 
     /**
-     * 점검용. 메시지가 빠져서 오래 멈춘 작업의 id를 오래된 것부터 찾는다 (메시지 큐 실습 4단계).
+     * 점검용. 오래 멈춘 작업의 id를 오래된 것부터 찾는다.
      * 찾기만 하고 상태는 바꾸지 않는다. Worker가 이 id들을 큐에 다시 넣는다.
      *
-     * 방금 접수한 작업과 다시 시도하려고 기다리는 작업은 찾지 않는다. 그 작업들의 메시지는 이미 브로커에 있다.
-     * 한 번에 찾는 개수에 한도를 둔다. 브로커가 오래 꺼져 있었을 때 메시지를 한꺼번에 쏟아 넣지 않기 위해서다.
+     * 보낼 편지함이 "보내지 못한 메시지"를 책임진다. 이 점검은 그 뒤에 생기는 문제의 마지막 안전망이다.
+     * - 브로커로 나간 메시지가 처리되지 못하고 사라진 경우 (예: DB 장애로 리스너가 메시지를 거절해 DLQ로 간 경우)
+     * - 처리 도중 서버가 멈춰 작업이 PROCESSING에 남은 경우
+     * 드문 경우만 맡으므로 기준 시간을 길게 잡는다 (pending-idle-seconds, stale-after-minutes).
+     *
+     * 한 번에 찾는 개수에 한도를 둔다. 메시지를 한꺼번에 쏟아 넣지 않기 위해서다.
      */
     fun findStuckJobIds(now: LocalDateTime = LocalDateTime.now()): List<Long> {
         return dubbingJobRepository.findStuckJobIds(
@@ -201,7 +179,8 @@ class DubbingJobService(
      * 처리 실패를 기록한다.
      * 일시적인 오류이고 재시도 횟수가 남았으면 PENDING으로 되돌리고, 아니면 FAILED로 끝낸다.
      *
-     * PENDING으로 되돌린 작업은 대기 큐에 메시지를 넣는다 (메시지 큐 실습 3단계).
+     * PENDING으로 되돌린 작업은 대기 큐로 갈 메시지를 보낼 편지함에 넣는다.
+     * 상태 변경과 메시지를 같은 트랜잭션으로 저장한다. 그래서 "PENDING으로 되돌렸는데 메시지가 없는" 경우가 생기지 않는다.
      * 대기 시간이 지나면 브로커가 그 메시지를 작업 큐로 옮기고, 리스너가 다시 시도한다.
      * 시도 횟수는 메시지가 아니라 DB(attempts)가 센다. 그래서 FAILED가 된 작업에는 메시지를 넣지 않는다.
      */
@@ -211,7 +190,8 @@ class DubbingJobService(
         if (job == null || job.status != DubbingJobStatus.PROCESSING) return
         if (retryable && job.hasAttemptsLeft(maxAttempts)) {
             job.retryLater(reason)
-            publishAfterCommit(jobId, delayed = true)
+            // 얼마나 기다릴지는 메시지가 아니라 대기 큐의 설정(TTL)이 정한다 (DubbingQueueConfig)
+            outbox.add(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId.toString())
         } else {
             job.fail(reason)
         }

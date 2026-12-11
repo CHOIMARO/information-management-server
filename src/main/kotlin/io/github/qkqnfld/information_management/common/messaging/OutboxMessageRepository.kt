@@ -1,0 +1,27 @@
+package io.github.qkqnfld.information_management.common.messaging
+
+import org.springframework.data.jpa.repository.JpaRepository
+import org.springframework.data.jpa.repository.Query
+import org.springframework.data.repository.query.Param
+
+interface OutboxMessageRepository : JpaRepository<OutboxMessage, Long> {
+
+    /**
+     * 아직 보내지 않은 메시지를 오래된 것부터 가져오고 그 행들을 잠근다.
+     *
+     * for update: 트랜잭션이 끝날 때까지 이 행들을 다른 트랜잭션이 가져가지 못하게 잠근다.
+     * skip locked: 다른 트랜잭션이 이미 잠근 행은 기다리지 않고 건너뛴다.
+     * 그래서 서버가 여러 대여도 같은 메시지를 함께 보내지 않고, 서로 기다리지도 않는다.
+     */
+    @Query(
+        value = """
+            select * from outbox_messages
+            where published_at is null
+            order by id
+            limit :limit
+            for update skip locked
+        """,
+        nativeQuery = true,
+    )
+    fun findUnpublishedForUpdate(@Param("limit") limit: Int): List<OutboxMessage>
+}

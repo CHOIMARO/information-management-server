@@ -1,11 +1,12 @@
 package io.github.qkqnfld.information_management.dubbing
 
+import io.github.qkqnfld.information_management.common.messaging.MessagePublisher
 import io.github.qkqnfld.information_management.dubbing.application.DubbingJobService
 import io.github.qkqnfld.information_management.dubbing.application.DubbingJobWorker
 import io.github.qkqnfld.information_management.dubbing.domain.PresetVoice
 import io.github.qkqnfld.information_management.dubbing.infrastructure.AudioStorage
-import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobPublisher
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobRepository
+import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingQueueConfig
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsClient
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsErrorType
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsException
@@ -46,7 +47,8 @@ import kotlin.test.assertFailsWith
 
 /**
  * 더빙 작업 API 통합 테스트.
- * TTS 업체(TtsClient), S3(AudioStorage), 메시지 큐(DubbingJobPublisher)만 가짜로 바꾼다.
+ * TTS 업체(TtsClient), S3(AudioStorage), 브로커 발행(MessagePublisher)만 가짜로 바꾼다.
+ * 서비스가 보내는 메시지는 보낼 편지함(outbox_messages)에 저장되었는지로 확인한다.
  * 실제 브로커로 메시지가 가는지는 DubbingJobMessagingTest가 따로 검증한다.
  * Worker의 점검은 자동 실행을 막아 둔다(test application.properties).
  * 테스트는 리스너 메서드(onJobMessage)를 직접 불러 처리 시점을 통제한다.
@@ -80,7 +82,7 @@ class DubbingJobApiTest {
     private lateinit var audioStorage: AudioStorage
 
     @MockitoBean
-    private lateinit var dubbingJobPublisher: DubbingJobPublisher
+    private lateinit var messagePublisher: MessagePublisher
 
     private lateinit var token: String
 
@@ -107,10 +109,12 @@ class DubbingJobApiTest {
     }
 
     @Test
-    fun `더빙을 요청하면 그 작업의 id를 메시지 큐에 넣는다`() {
+    fun `더빙을 요청하면 그 작업의 메시지를 보낼 편지함에 넣는다`() {
         val jobId = createJobId("""{"text":"안녕하세요","presetVoice":"SEOHYEON"}""")
 
-        verify(dubbingJobPublisher).publish(jobId)
+        assertEquals(1, outboxCount(DubbingQueueConfig.DUBBING_JOB_QUEUE, jobId))
+        // 접수할 때는 브로커를 부르지 않는다. 브로커로 보내는 일은 전달자(OutboxRelay)가 한다.
+        verify(messagePublisher, never()).publish(any(), any())
     }
 
     // ==================== 메시지 수신 ====================
@@ -156,38 +160,38 @@ class DubbingJobApiTest {
     // ==================== 재시도 (대기 큐) ====================
 
     @Test
-    fun `일시적인 오류로 실패하면 대기 큐에 메시지를 넣어 다시 시도하게 한다`() {
+    fun `일시적인 오류로 실패하면 대기 큐로 갈 메시지를 보낼 편지함에 넣는다`() {
         whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
         val jobId = createJobId("""{"text":"대기 큐로","presetVoice":"SEOHYEON"}""")
 
         worker.onJobMessage(jobId.toString(), false)
 
-        verify(dubbingJobPublisher).publishDelayed(jobId)
+        assertEquals(1, outboxCount(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId))
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("PENDING"))
     }
 
     @Test
-    fun `마지막 시도까지 실패하면 FAILED가 되고 대기 큐에 더 넣지 않는다`() {
+    fun `마지막 시도까지 실패하면 FAILED가 되고 대기 큐로 갈 메시지를 더 넣지 않는다`() {
         whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
         val jobId = createJobId("""{"text":"세 번 실패","presetVoice":"SEOHYEON"}""")
 
         repeat(3) { worker.onJobMessage(jobId.toString(), false) }
 
-        // 1번째와 2번째 실패 뒤에만 대기 큐에 넣는다. 3번째 실패는 FAILED로 끝난다.
-        verify(dubbingJobPublisher, times(2)).publishDelayed(jobId)
+        // 1번째와 2번째 실패 뒤에만 메시지를 넣는다. 3번째 실패는 FAILED로 끝난다.
+        assertEquals(2, outboxCount(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId))
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("FAILED"))
     }
 
     @Test
-    fun `다시 시도해도 소용없는 오류는 대기 큐에 넣지 않는다`() {
+    fun `다시 시도해도 소용없는 오류는 대기 큐로 갈 메시지를 넣지 않는다`() {
         whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.INVALID_INPUT, "422"))
         val jobId = createJobId("""{"text":"입력 오류","presetVoice":"SEOHYEON"}""")
 
         worker.onJobMessage(jobId.toString(), false)
 
-        verify(dubbingJobPublisher, never()).publishDelayed(any())
+        assertEquals(0, outboxCount(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId))
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("FAILED"))
     }
@@ -220,41 +224,40 @@ class DubbingJobApiTest {
             .andExpect(jsonPath("$.status").value("PROCESSING"))
     }
 
-    // ==================== 점검 (빠진 메시지 다시 보내기) ====================
+    // ==================== 점검 (오래 멈춘 작업의 메시지 다시 보내기) ====================
+    // 점검은 보낼 편지함을 거치지 않고 브로커로 바로 보낸다. 그래서 MessagePublisher를 불렀는지로 확인한다.
 
     @Test
     fun `점검은 방금 접수한 작업의 메시지를 다시 보내지 않는다`() {
-        val jobId = createJobId("""{"text":"방금 접수","presetVoice":"SEOHYEON"}""")
+        createJobId("""{"text":"방금 접수","presetVoice":"SEOHYEON"}""")
 
         worker.republishStuckJobs()
 
-        // 접수할 때 보낸 1번뿐이다
-        verify(dubbingJobPublisher, times(1)).publish(jobId)
+        verify(messagePublisher, never()).publish(any(), any())
     }
 
     @Test
     fun `점검은 오래 멈춘 PENDING 작업의 메시지를 다시 보낸다`() {
-        val jobId = createJobId("""{"text":"메시지가 빠진 작업","presetVoice":"SEOHYEON"}""")
-        // 접수한 지 2분이 지났는데 아무도 처리하지 않은 상황을 만든다 (기준은 60초)
-        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '2 minutes' where id = ?", jobId)
+        val jobId = createJobId("""{"text":"메시지가 사라진 작업","presetVoice":"SEOHYEON"}""")
+        // 접수한 지 6분이 지났는데 아무도 처리하지 않은 상황을 만든다 (기준은 5분)
+        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '6 minutes' where id = ?", jobId)
 
         worker.republishStuckJobs()
 
-        // 접수할 때 1번 + 점검이 1번
-        verify(dubbingJobPublisher, times(2)).publish(jobId)
+        verify(messagePublisher).publish(DubbingQueueConfig.DUBBING_JOB_QUEUE, jobId.toString())
     }
 
     @Test
     fun `점검은 다시 시도하려고 기다리는 작업의 메시지를 다시 보내지 않는다`() {
         whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
         val jobId = createJobId("""{"text":"재시도 대기 중","presetVoice":"SEOHYEON"}""")
-        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '2 minutes' where id = ?", jobId)
-        // 방금 한 번 실패했다. 대기 큐에 이 작업의 메시지가 있다.
+        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '6 minutes' where id = ?", jobId)
+        // 방금 한 번 실패했다. 대기 큐로 갈 메시지가 보낼 편지함에 있다.
         worker.onJobMessage(jobId.toString(), false)
 
         worker.republishStuckJobs()
 
-        verify(dubbingJobPublisher, times(1)).publish(jobId)
+        verify(messagePublisher, never()).publish(any(), any())
     }
 
     @Test
@@ -265,7 +268,7 @@ class DubbingJobApiTest {
         jdbcTemplate.update("update dubbing_jobs set started_at = started_at - interval '6 minutes' where id = ?", jobId)
 
         worker.republishStuckJobs()
-        verify(dubbingJobPublisher, times(2)).publish(jobId)
+        verify(messagePublisher).publish(DubbingQueueConfig.DUBBING_JOB_QUEUE, jobId.toString())
 
         // 점검이 보낸 메시지는 다시 전달된 메시지가 아니다. 그래도 오래 멈춘 작업이므로 이어받는다.
         worker.onJobMessage(jobId.toString(), false)
@@ -466,6 +469,14 @@ class DubbingJobApiTest {
     private fun createJobId(json: String, withToken: String = token): Long {
         val body = createJob(json, withToken).andExpect(status().isAccepted).andReturn().response.contentAsString
         return Regex("\"id\":(\\d+)").find(body)!!.groupValues[1].toLong()
+    }
+
+    /** 보낼 편지함에서 이 작업의 메시지 수를 센다. destination은 메시지가 갈 큐의 이름이다. */
+    private fun outboxCount(destination: String, jobId: Long): Int {
+        return jdbcTemplate.queryForObject(
+            "select count(*) from outbox_messages where destination = ? and payload = ?",
+            Int::class.java, destination, jobId.toString(),
+        )!!
     }
 
     /** 업체가 providerVoiceId를 발급한다고 가정하고 내 목소리를 등록한 뒤, 우리 쪽 목소리 id를 반환한다. */
