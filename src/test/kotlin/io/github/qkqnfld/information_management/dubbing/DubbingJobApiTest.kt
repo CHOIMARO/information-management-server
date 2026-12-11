@@ -3,6 +3,7 @@ package io.github.qkqnfld.information_management.dubbing
 import io.github.qkqnfld.information_management.dubbing.application.DubbingJobWorker
 import io.github.qkqnfld.information_management.dubbing.domain.PresetVoice
 import io.github.qkqnfld.information_management.dubbing.infrastructure.AudioStorage
+import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobPublisher
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobRepository
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsClient
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsErrorType
@@ -38,7 +39,8 @@ import kotlin.test.Test
 
 /**
  * 더빙 작업 API 통합 테스트.
- * TTS 업체(TtsClient)와 S3(AudioStorage)만 가짜로 바꾼다.
+ * TTS 업체(TtsClient), S3(AudioStorage), 메시지 큐(DubbingJobPublisher)만 가짜로 바꾼다.
+ * 실제 브로커로 메시지가 가는지는 DubbingJobMessagingTest가 따로 검증한다.
  * Worker는 자동 실행을 막아 두고(test application.properties), processNext()를 직접 불러 처리 시점을 통제한다.
  */
 @SpringBootTest
@@ -63,6 +65,9 @@ class DubbingJobApiTest {
     @MockitoBean
     private lateinit var audioStorage: AudioStorage
 
+    @MockitoBean
+    private lateinit var dubbingJobPublisher: DubbingJobPublisher
+
     private lateinit var token: String
 
     /**
@@ -85,6 +90,13 @@ class DubbingJobApiTest {
             .andExpect(jsonPath("$.status").value("PENDING"))
             .andExpect(jsonPath("$.presetVoice").value("SEOHYEON"))
             .andExpect(jsonPath("$.audioUrl").doesNotExist())
+    }
+
+    @Test
+    fun `더빙을 요청하면 그 작업의 id를 메시지 큐에 넣는다`() {
+        val jobId = createJobId("""{"text":"안녕하세요","presetVoice":"SEOHYEON"}""")
+
+        verify(dubbingJobPublisher).publish(jobId)
     }
 
     @Test

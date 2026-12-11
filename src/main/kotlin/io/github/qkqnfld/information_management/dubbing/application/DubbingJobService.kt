@@ -7,6 +7,7 @@ import io.github.qkqnfld.information_management.dubbing.domain.DubbingJobStatus
 import io.github.qkqnfld.information_management.dubbing.domain.PresetVoice
 import io.github.qkqnfld.information_management.dubbing.infrastructure.AudioStorage
 import io.github.qkqnfld.information_management.dubbing.infrastructure.CustomVoiceRepository
+import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobPublisher
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobRepository
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsVoice
 import org.slf4j.LoggerFactory
@@ -29,6 +30,7 @@ class DubbingJobService(
     private val dubbingJobRepository: DubbingJobRepository,
     private val customVoiceRepository: CustomVoiceRepository,
     private val audioStorage: AudioStorage,
+    private val dubbingJobPublisher: DubbingJobPublisher,
     @Value("\${dubbing.worker.max-attempts:3}") private val maxAttempts: Int,
     @Value("\${dubbing.worker.stale-after-minutes:5}") private val staleAfterMinutes: Long,
 ) {
@@ -40,6 +42,9 @@ class DubbingJobService(
     /**
      * 더빙 작업을 PENDING 상태로 접수한다. 실제 처리는 Worker가 나중에 한다.
      * 내 목소리를 지정했다면 그 목소리의 주인인지 먼저 확인한다.
+     *
+     * 메시지 큐 실습 1단계: 접수한 작업의 id를 큐에도 넣는다.
+     * 아직 큐를 읽는 쪽은 없다. 처리는 전과 같이 Worker가 DB를 조회해서 한다.
      */
     @Transactional
     fun create(memberId: Long, text: String, presetVoice: PresetVoice?, customVoiceId: Long?, speed: Double): DubbingJobResult {
@@ -50,6 +55,9 @@ class DubbingJobService(
         val job = dubbingJobRepository.save(
             DubbingJob(memberId = memberId, text = text, presetVoice = presetVoice, customVoiceId = customVoiceId, speed = speed),
         )
+        // 주의: 이 호출은 트랜잭션이 커밋되기 전에 실행된다.
+        // 그래서 "메시지는 나갔는데 DB 저장은 롤백된" 경우가 생길 수 있다. 이 문제는 다음 단계에서 다룬다.
+        dubbingJobPublisher.publish(job.id)
         return DubbingJobResult(job = job, audioUrl = null)
     }
 
