@@ -39,4 +39,18 @@ interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
         nativeQuery = true,
     )
     fun findNextForProcessing(@Param("staleBefore") staleBefore: LocalDateTime): DubbingJob?
+
+    /**
+     * 메시지로 받은 작업 id로 대기 중(PENDING)인 작업을 가져오고 그 행을 잠근다 (메시지 큐 실습 2단계).
+     * 작업이 없거나, 폴링이나 다른 서버가 이미 가져가서 PENDING이 아니면 null을 돌려준다.
+     *
+     * 이 쿼리에는 skip locked가 없다. 다른 트랜잭션이 이 행을 잠그고 있으면 그 트랜잭션이 끝날 때까지 기다린다.
+     * 기다린 뒤에 PostgreSQL이 조건(status = 'PENDING')을 다시 확인한다.
+     * 그 사이에 상태가 바뀌었으면 결과에서 빠진다. 그래서 한 작업을 두 곳이 함께 가져가지 못한다.
+     */
+    @Query(
+        value = "select * from dubbing_jobs where id = :id and status = 'PENDING' for update",
+        nativeQuery = true,
+    )
+    fun findPendingByIdForUpdate(@Param("id") id: Long): DubbingJob?
 }

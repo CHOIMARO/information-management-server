@@ -1,28 +1,46 @@
 package io.github.qkqnfld.information_management.dubbing
 
+import io.github.qkqnfld.information_management.dubbing.domain.DubbingJobStatus
+import io.github.qkqnfld.information_management.dubbing.domain.PresetVoice
+import io.github.qkqnfld.information_management.dubbing.infrastructure.AudioStorage
+import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobRepository
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingQueueConfig
+import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsClient
+import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsVoice
 import io.github.qkqnfld.information_management.support.TestMembers
+import org.awaitility.Awaitility.await
+import org.junit.jupiter.api.BeforeEach
+import org.mockito.kotlin.any
+import org.mockito.kotlin.verify
+import org.mockito.kotlin.whenever
 import org.springframework.amqp.rabbit.core.RabbitTemplate
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc
+import org.springframework.data.repository.findByIdOrNull
 import org.springframework.http.MediaType
 import org.springframework.test.context.DynamicPropertyRegistry
 import org.springframework.test.context.DynamicPropertySource
+import org.springframework.test.context.bean.override.mockito.MockitoBean
 import org.springframework.test.web.servlet.MockMvc
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.testcontainers.rabbitmq.RabbitMQContainer
+import java.time.Duration
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
 /**
- * 더빙 작업 메시지 발행 통합 테스트 (메시지 큐 실습 1단계).
+ * 더빙 작업 메시지 흐름 통합 테스트 (메시지 큐 실습 2단계).
  *
- * 다른 테스트는 DubbingJobPublisher를 가짜로 바꾼다. 이 테스트만 진짜 RabbitMQ를 쓴다.
- * 그래서 "Spring이 브로커에 접속해 큐를 만들고 메시지를 넣는다"까지 확인한다.
+ * 다른 테스트는 메시지 발행을 가짜로 바꾸고 리스너를 꺼 둔다. 이 테스트만 진짜 RabbitMQ를 쓴다.
+ * 그래서 "작업 접수 → 메시지 발행 → 리스너 수신 → 작업 처리"가 실제로 이어지는지 확인한다.
+ * TTS 업체(TtsClient)와 S3(AudioStorage)는 여기서도 가짜다.
  *
  * 브로커는 Testcontainers가 컨테이너로 띄운다 (Docker 필요). 로컬의 compose 브로커와는 별개다.
+ *
+ * 폴링은 테스트 설정에서 꺼져 있다 (initial-delay 1시간).
+ * 그래서 이 테스트에서 작업이 COMPLETED가 되면, 메시지를 받아서 처리한 것이다.
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -37,26 +55,59 @@ class DubbingJobMessagingTest {
     @Autowired
     private lateinit var rabbitTemplate: RabbitTemplate
 
-    @Test
-    fun `더빙을 요청하면 작업 id가 큐에 메시지로 들어간다`() {
-        val token = testMembers.newMemberToken()
+    @Autowired
+    private lateinit var dubbingJobRepository: DubbingJobRepository
 
+    @MockitoBean
+    private lateinit var ttsClient: TtsClient
+
+    @MockitoBean
+    private lateinit var audioStorage: AudioStorage
+
+    @BeforeEach
+    fun setUp() {
+        whenever(ttsClient.synthesize(any(), any(), any())).thenReturn(byteArrayOf(1, 2, 3))
+    }
+
+    @Test
+    fun `더빙을 요청하면 리스너가 메시지를 받아 작업을 처리한다`() {
+        val jobId = createJobId("""{"text":"안녕하세요","presetVoice":"SEOHYEON"}""")
+
+        awaitCompleted(jobId)
+        verify(ttsClient).synthesize("안녕하세요", TtsVoice.Preset(PresetVoice.SEOHYEON), 1.0)
+    }
+
+    @Test
+    fun `잘못된 메시지가 와도 리스너는 다음 메시지를 계속 처리한다`() {
+        rabbitTemplate.convertAndSend(DubbingQueueConfig.DUBBING_JOB_QUEUE, "작업 id가 아님")
+        rabbitTemplate.convertAndSend(DubbingQueueConfig.DUBBING_JOB_QUEUE, "999999")
+
+        val jobId = createJobId("""{"text":"잘못된 메시지 다음","presetVoice":"SEOHYEON"}""")
+
+        awaitCompleted(jobId)
+    }
+
+    // ==================== 도우미 ====================
+
+    private fun createJobId(json: String): Long {
         val body = mockMvc.perform(
             post("/dubbing-jobs")
-                .header("Authorization", "Bearer $token")
+                .header("Authorization", "Bearer ${testMembers.newMemberToken()}")
                 .contentType(MediaType.APPLICATION_JSON)
-                .content("""{"text":"안녕하세요","presetVoice":"SEOHYEON"}"""),
+                .content(json),
         ).andExpect(status().isAccepted).andReturn().response.contentAsString
-        val jobId = Regex("\"id\":(\\d+)").find(body)!!.groupValues[1]
+        return Regex("\"id\":(\\d+)").find(body)!!.groupValues[1].toLong()
+    }
 
-        // 큐에서 메시지 하나를 꺼낸다. 메시지가 올 때까지 최대 5초 기다린다.
-        val message = rabbitTemplate.receiveAndConvert(DubbingQueueConfig.DUBBING_JOB_QUEUE, RECEIVE_TIMEOUT_MS)
-
-        assertEquals(jobId, message)
+    /** 리스너는 다른 스레드에서 돈다. 그래서 작업이 COMPLETED가 될 때까지 짧게 반복해서 확인한다. */
+    private fun awaitCompleted(jobId: Long) {
+        await().atMost(AWAIT_TIMEOUT).untilAsserted {
+            assertEquals(DubbingJobStatus.COMPLETED, dubbingJobRepository.findByIdOrNull(jobId)?.status)
+        }
     }
 
     companion object {
-        private const val RECEIVE_TIMEOUT_MS = 5_000L
+        private val AWAIT_TIMEOUT: Duration = Duration.ofSeconds(10)
 
         /**
          * 테스트용 브로커. 이 클래스가 처음 쓰일 때 컨테이너를 띄운다.
@@ -67,6 +118,7 @@ class DubbingJobMessagingTest {
         /**
          * 컨테이너의 포트는 실행할 때마다 달라진다.
          * 그래서 Spring 컨텍스트를 만들기 전에 접속 설정을 컨테이너의 실제 값으로 바꾼다.
+         * 리스너도 이 테스트에서만 켠다 (테스트용 properties의 기본값은 꺼짐).
          */
         @JvmStatic
         @DynamicPropertySource
@@ -75,6 +127,7 @@ class DubbingJobMessagingTest {
             registry.add("spring.rabbitmq.port") { rabbit.amqpPort }
             registry.add("spring.rabbitmq.username") { rabbit.adminUsername }
             registry.add("spring.rabbitmq.password") { rabbit.adminPassword }
+            registry.add("spring.rabbitmq.listener.simple.auto-startup") { true }
         }
     }
 }

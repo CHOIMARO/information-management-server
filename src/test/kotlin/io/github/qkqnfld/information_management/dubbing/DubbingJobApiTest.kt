@@ -16,6 +16,7 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argThat
 import org.mockito.kotlin.eq
+import org.mockito.kotlin.never
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
@@ -98,6 +99,51 @@ class DubbingJobApiTest {
 
         verify(dubbingJobPublisher).publish(jobId)
     }
+
+    // ==================== 메시지 수신 ====================
+    // 이 테스트 클래스는 브로커 없이 돈다. 그래서 리스너 메서드(onJobMessage)를 직접 부른다.
+    // 진짜 브로커에서 메시지가 오는 흐름은 DubbingJobMessagingTest가 검증한다.
+
+    @Test
+    fun `메시지를 받으면 그 작업을 처리한다`() {
+        val jobId = createJobId("""{"text":"메시지로 시작","presetVoice":"SEOHYEON"}""")
+
+        worker.onJobMessage(jobId.toString())
+
+        verify(ttsClient).synthesize("메시지로 시작", TtsVoice.Preset(PresetVoice.SEOHYEON), 1.0)
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("COMPLETED"))
+    }
+
+    @Test
+    fun `같은 메시지를 두 번 받아도 한 번만 합성한다`() {
+        val jobId = createJobId("""{"text":"중복 메시지","presetVoice":"SEOHYEON"}""")
+
+        worker.onJobMessage(jobId.toString())
+        worker.onJobMessage(jobId.toString())
+
+        verify(ttsClient, times(1)).synthesize(any(), any(), any())
+    }
+
+    @Test
+    fun `폴링이 먼저 처리한 작업의 메시지는 버린다`() {
+        val jobId = createJobId("""{"text":"폴링이 먼저","presetVoice":"SEOHYEON"}""")
+
+        worker.processNext()
+        worker.onJobMessage(jobId.toString())
+
+        verify(ttsClient, times(1)).synthesize(any(), any(), any())
+    }
+
+    @Test
+    fun `없는 작업의 메시지와 작업 id가 아닌 메시지는 오류 없이 버린다`() {
+        worker.onJobMessage("999999")
+        worker.onJobMessage("작업 id가 아님")
+
+        verify(ttsClient, never()).synthesize(any(), any(), any())
+    }
+
+    // ==================== 폴링 ====================
 
     @Test
     fun `Worker가 처리하면 COMPLETED가 되고 다운로드 URL이 생긴다`() {

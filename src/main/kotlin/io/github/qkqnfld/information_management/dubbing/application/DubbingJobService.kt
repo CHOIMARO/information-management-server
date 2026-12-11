@@ -17,6 +17,8 @@ import org.springframework.data.domain.Pageable
 import org.springframework.data.repository.findByIdOrNull
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import org.springframework.transaction.support.TransactionSynchronization
+import org.springframework.transaction.support.TransactionSynchronizationManager
 import java.time.LocalDateTime
 
 /**
@@ -43,8 +45,8 @@ class DubbingJobService(
      * 더빙 작업을 PENDING 상태로 접수한다. 실제 처리는 Worker가 나중에 한다.
      * 내 목소리를 지정했다면 그 목소리의 주인인지 먼저 확인한다.
      *
-     * 메시지 큐 실습 1단계: 접수한 작업의 id를 큐에도 넣는다.
-     * 아직 큐를 읽는 쪽은 없다. 처리는 전과 같이 Worker가 DB를 조회해서 한다.
+     * 접수한 작업의 id를 메시지 큐에도 넣는다 (메시지 큐 실습).
+     * Worker가 그 메시지를 받아 바로 처리를 시작한다. 메시지는 트랜잭션이 커밋된 뒤에 보낸다.
      */
     @Transactional
     fun create(memberId: Long, text: String, presetVoice: PresetVoice?, customVoiceId: Long?, speed: Double): DubbingJobResult {
@@ -55,10 +57,33 @@ class DubbingJobService(
         val job = dubbingJobRepository.save(
             DubbingJob(memberId = memberId, text = text, presetVoice = presetVoice, customVoiceId = customVoiceId, speed = speed),
         )
-        // 주의: 이 호출은 트랜잭션이 커밋되기 전에 실행된다.
-        // 그래서 "메시지는 나갔는데 DB 저장은 롤백된" 경우가 생길 수 있다. 이 문제는 다음 단계에서 다룬다.
-        dubbingJobPublisher.publish(job.id)
+        publishAfterCommit(job.id)
         return DubbingJobResult(job = job, audioUrl = null)
+    }
+
+    /**
+     * 지금 트랜잭션이 커밋된 뒤에 작업 id를 큐에 넣는다.
+     *
+     * 커밋 전에 보내면 안 되는 이유는 두 가지다.
+     * - 받는 쪽이 메시지를 먼저 받으면, 아직 커밋되지 않은 작업을 DB에서 찾지 못한다.
+     *   실제로 20건 중 1건을 받는 쪽이 놓쳤다.
+     * - 메시지는 나갔는데 트랜잭션이 롤백되면, 없는 작업의 메시지가 큐에 남는다.
+     *
+     * 발행이 실패해도 접수는 성공으로 둔다. 작업은 이미 DB에 PENDING으로 저장되었다.
+     * 메시지가 없어도 Worker의 폴링이 그 작업을 찾아 처리한다.
+     */
+    private fun publishAfterCommit(jobId: Long) {
+        TransactionSynchronizationManager.registerSynchronization(
+            object : TransactionSynchronization {
+                override fun afterCommit() {
+                    try {
+                        dubbingJobPublisher.publish(jobId)
+                    } catch (e: Exception) {
+                        log.warn("작업 메시지 발행 실패. 폴링이 처리한다: jobId={}", jobId, e)
+                    }
+                }
+            },
+        )
     }
 
     /** 내 작업 단건 조회. 남의 작업은 존재하더라도 404로 응답한다 (리소스 존재 은닉). */
@@ -106,7 +131,23 @@ class DubbingJobService(
     fun claimNext(now: LocalDateTime = LocalDateTime.now()): DubbingTask? {
         val job = dubbingJobRepository.findNextForProcessing(staleBefore = now.minusMinutes(staleAfterMinutes))
             ?: return null
+        return startProcessing(job, now)
+    }
 
+    /**
+     * 메시지로 받은 작업 id의 작업을 가져와 PROCESSING으로 바꾼다 (메시지 큐 실습 2단계).
+     * 메시지는 신호일 뿐이고 기준은 DB의 상태다. 그래서 작업이 아직 PENDING일 때만 가져온다.
+     *
+     * @return 가져온 작업의 사본. 작업이 없거나 이미 다른 쪽이 가져갔으면 null (그 메시지는 버려도 된다)
+     */
+    @Transactional
+    fun claim(jobId: Long, now: LocalDateTime = LocalDateTime.now()): DubbingTask? {
+        val job = dubbingJobRepository.findPendingByIdForUpdate(jobId) ?: return null
+        return startProcessing(job, now)
+    }
+
+    /** 잠근 작업을 PROCESSING으로 바꾸고 사본을 만든다. 처리할 수 없는 작업이면 FAILED로 끝내고 null을 반환한다. */
+    private fun startProcessing(job: DubbingJob, now: LocalDateTime): DubbingTask? {
         // PROCESSING에 멈춰 있던 작업이 이미 한도만큼 시도했다면 더는 시도하지 않는다
         if (!job.hasAttemptsLeft(maxAttempts)) {
             job.fail("재시도 한도를 넘었습니다", now)
