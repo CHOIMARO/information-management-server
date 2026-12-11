@@ -1,8 +1,10 @@
 package io.github.qkqnfld.information_management.common.messaging
 
 import org.springframework.data.jpa.repository.JpaRepository
+import org.springframework.data.jpa.repository.Modifying
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
+import java.time.LocalDateTime
 
 interface OutboxMessageRepository : JpaRepository<OutboxMessage, Long> {
 
@@ -24,4 +26,16 @@ interface OutboxMessageRepository : JpaRepository<OutboxMessage, Long> {
         nativeQuery = true,
     )
     fun findUnpublishedForUpdate(@Param("limit") limit: Int): List<OutboxMessage>
+
+    /**
+     * 기준 시각보다 먼저 보낸 메시지를 지우고, 지운 행의 수를 돌려준다 (정리 배치용).
+     * 아직 보내지 않은 메시지는 지우지 않는다. published_at이 null이면 이 조건에 맞지 않는다.
+     *
+     * @Modifying: 이 쿼리가 조회가 아니라 변경임을 Spring Data에 알린다. delete 문 하나로 한꺼번에 지운다.
+     * 메서드 이름으로 만드는 삭제(deleteBy...)는 쓰지 않았다. 그 방식은 행을 모두 읽어 온 뒤에 하나씩 지운다.
+     * 이 테이블은 메시지마다 행이 생겨서 지울 행이 많다.
+     */
+    @Modifying
+    @Query("delete from OutboxMessage m where m.publishedAt < :before")
+    fun deletePublishedBefore(@Param("before") before: LocalDateTime): Int
 }

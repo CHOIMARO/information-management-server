@@ -13,7 +13,7 @@ import java.time.LocalDateTime
  *
  * Outbox.add가 도메인의 변경과 같은 트랜잭션에서 이 행을 만든다.
  * OutboxRelay가 이 행을 읽어 브로커로 보내고 markPublished로 표시한다.
- * 보낸 행은 지우지 않고 기록으로 남긴다.
+ * 보낸 행은 바로 지우지 않고 기록으로 남긴다. 보관 기간이 지나면 OutboxCleanupScheduler가 지운다.
  */
 @Entity
 @Table(name = "outbox_messages")

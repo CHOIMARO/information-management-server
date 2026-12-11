@@ -70,7 +70,8 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   OutboxRelay가 커밋 직후(@TransactionalEventListener, 다른 스레드)와 10초 주기(@Scheduled, for update skip locked)로
   MessagePublisher(인터페이스 → RabbitMessagePublisher)를 통해 보내고 published_at을 기록한다.
   전달 보장은 "최소 한 번"이다. 받는 쪽은 같은 메시지를 두 번 받아도 한 번만 처리해야 한다.
-  보낸 행을 지우는 정리 배치는 아직 없다. 테스트는 OutboxRelay.relay()를 직접 부른다 (`OutboxTest`).
+  보낸 행은 매일 04시 30분 @Scheduled 배치(OutboxCleanupScheduler)가 보관 기간(outbox.cleanup.retention-days, 7일) 뒤에 지운다.
+  아직 보내지 않은 행은 지우지 않는다. 테스트는 OutboxRelay.relay()를 직접 부른다 (`OutboxTest`, `OutboxCleanupTest`).
 
 ## 아키텍처: 실용형 레이어드 (선택적 Facade)
 
