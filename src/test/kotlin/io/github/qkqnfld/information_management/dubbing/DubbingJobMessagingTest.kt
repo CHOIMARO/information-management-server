@@ -1,5 +1,6 @@
 package io.github.qkqnfld.information_management.dubbing
 
+import io.github.qkqnfld.information_management.common.messaging.MessagePublisher
 import io.github.qkqnfld.information_management.common.messaging.OutboxMessage
 import io.github.qkqnfld.information_management.common.messaging.OutboxMessageRepository
 import io.github.qkqnfld.information_management.common.messaging.OutboxRelay
@@ -21,6 +22,9 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
 import org.mockito.kotlin.whenever
+import org.springframework.amqp.AmqpException
+import org.springframework.amqp.core.AmqpAdmin
+import org.springframework.amqp.core.QueueBuilder
 import org.springframework.amqp.rabbit.core.RabbitTemplate
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
@@ -38,6 +42,7 @@ import org.testcontainers.rabbitmq.RabbitMQContainer
 import java.time.Duration
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 
 /**
@@ -45,7 +50,7 @@ import kotlin.test.assertNotNull
  *
  * 다른 테스트는 브로커 없이 돈다 (전달자와 리스너를 꺼 둔다). 이 테스트만 진짜 RabbitMQ를 쓴다.
  * 그래서 "작업 접수 → 보낼 편지함 → 전달자 → 브로커 → 리스너 수신 → 작업 처리"가 실제로 이어지는지 확인한다.
- * 브로커가 하는 일(대기 큐에서 작업 큐로 옮기기, 거절한 메시지를 DLQ로 옮기기)도 여기서만 확인할 수 있다.
+ * 브로커가 하는 일(대기 큐에서 작업 큐로 옮기기, 거절한 메시지를 DLQ로 옮기기, 발행 확인 응답)도 여기서만 확인할 수 있다.
  * TTS 업체(TtsClient)와 S3(AudioStorage)는 여기서도 가짜다.
  *
  * 브로커는 Testcontainers가 컨테이너로 띄운다 (Docker 필요). 로컬의 compose 브로커와는 별개다.
@@ -77,6 +82,12 @@ class DubbingJobMessagingTest {
 
     @Autowired
     private lateinit var outboxMessageRepository: OutboxMessageRepository
+
+    @Autowired
+    private lateinit var messagePublisher: MessagePublisher
+
+    @Autowired
+    private lateinit var amqpAdmin: AmqpAdmin
 
     @Autowired
     private lateinit var jdbcTemplate: JdbcTemplate
@@ -164,6 +175,30 @@ class DubbingJobMessagingTest {
         val found = generateSequence { rabbitTemplate.receiveAndConvert(DubbingQueueConfig.DUBBING_JOB_DEAD_LETTER_QUEUE, RECEIVE_TIMEOUT_MS) }
             .firstOrNull { it == payload }
         assertNotNull(found, "거절한 메시지가 DLQ에 없다")
+    }
+
+    // ==================== 발행 확인 ====================
+    // 위의 테스트들은 모두 브로커의 ack를 받은 뒤에 진행한다. 여기서는 브로커가 nack을 보내는 경우를 확인한다.
+
+    @Test
+    fun `브로커가 메시지를 받지 않으면 발행이 예외로 끝난다`() {
+        // 메시지를 1개만 담고, 가득 차면 새 메시지를 받지 않는 큐를 만든다. 브로커는 받지 않은 메시지에 nack을 보낸다.
+        // 지속(durable) 큐로 만든다. RabbitMQ 4는 지속하지 않으면서 여러 연결이 함께 쓰는 큐를 받지 않는다.
+        val queue = "test.full.${System.nanoTime()}"
+        amqpAdmin.declareQueue(
+            QueueBuilder.durable(queue).maxLength(1).overflow(QueueBuilder.Overflow.rejectPublish).build(),
+        )
+        try {
+            // 큐에 자리가 있다. 브로커가 ack를 보내고 발행이 정상으로 끝난다.
+            messagePublisher.publish(queue, "1번")
+
+            // 큐가 가득 찼다. 브로커가 nack을 보낸다.
+            assertFailsWith<AmqpException> {
+                messagePublisher.publish(queue, "2번")
+            }
+        } finally {
+            amqpAdmin.deleteQueue(queue)
+        }
     }
 
     // ==================== 도우미 ====================

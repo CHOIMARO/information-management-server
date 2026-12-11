@@ -13,7 +13,8 @@ package io.github.qkqnfld.information_management.common.messaging
 interface MessagePublisher {
 
     /**
-     * 메시지를 보낸다. 보내지 못하면 예외를 낸다.
+     * 메시지를 보낸다. 브로커가 메시지를 받았다고 확인한 뒤에 정상으로 끝난다.
+     * 보내지 못했거나 확인을 받지 못하면 예외를 낸다.
      *
      * @param destination 메시지를 받을 곳. RabbitMQ에서는 큐 이름이다
      * @param payload 메시지 본문
