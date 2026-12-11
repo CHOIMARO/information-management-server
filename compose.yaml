@@ -3,6 +3,7 @@
 #   DB만 실행:   docker compose up -d db   (IntelliJ에서 앱을 직접 돌릴 때)
 #   중지:        docker compose down      (데이터는 volume에 남는다)
 #   데이터 초기화: docker compose down -v
+#   RabbitMQ 실행: docker compose --profile mq up -d rabbitmq   (메시지 큐 실습용. 위 명령으로는 뜨지 않는다)
 services:
   db:
     image: postgres:17
@@ -21,6 +22,33 @@ services:
       interval: 3s
       timeout: 3s
       retries: 10
+
+  # 메시지 큐 실습용 브로커 (study/rabbitmq 브랜치).
+  #   실행: docker compose --profile mq up -d rabbitmq
+  #   중지: docker compose --profile mq stop rabbitmq
+  #   관리 화면: http://localhost:15672 (아래 계정으로 로그인)
+  rabbitmq:
+    # management 이미지는 관리 화면을 포함한다. 큐에 쌓인 메시지를 눈으로 확인할 수 있다.
+    image: rabbitmq:4-management
+    container_name: memo-rabbitmq
+    # profile을 붙인 서비스는 그 profile을 켠 명령에서만 뜬다.
+    # 그래서 'docker compose up -d --build'와 'docker compose up -d db'는 전과 같이 동작한다.
+    profiles: ["mq"]
+    ports:
+      # 앱이 접속하는 포트 (AMQP)
+      - "5672:5672"
+      # 관리 화면과 관리 API
+      - "15672:15672"
+    environment:
+      # 로컬 개발용 계정. application.properties의 spring.rabbitmq 값과 같아야 한다.
+      RABBITMQ_DEFAULT_USER: memo
+      RABBITMQ_DEFAULT_PASS: memo1234
+    # volume을 두지 않는다. 실습용이라 컨테이너를 지우면 큐와 메시지도 함께 사라진다.
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
 
   app:
     build: .

@@ -41,6 +41,9 @@ dependencies {
 	// BOM(platform)이 AWS 모듈들의 버전을 하나로 맞춰 주므로 개별 모듈에는 버전을 적지 않는다.
 	implementation(platform("software.amazon.awssdk:bom:2.57.8"))
 	implementation("software.amazon.awssdk:s3")
+	// RabbitMQ(메시지 브로커)에 접속하는 라이브러리. 메시지 큐 실습용이다 (study/rabbitmq 브랜치).
+	// Boot 4.2부터 RabbitMQ용 스타터는 이 이름이다 (spring-boot-starter-amqp는 범용 AMQP 1.0용으로 바뀌었다).
+	implementation("org.springframework.boot:spring-boot-starter-rabbitmq")
 	// API 문서 자동 생성(OpenAPI) + Swagger UI. 3.x가 Spring Boot 4용이다 (2.x는 Boot 3용).
 	// 문서 주소: /swagger-ui.html, JSON: /v3/api-docs. 운영에서는 환경변수로 끈다 (docs/ec2-setup.md 6-1).
 	implementation("org.springdoc:springdoc-openapi-starter-webmvc-ui:3.2.0")
@@ -53,6 +56,8 @@ dependencies {
 	// Testcontainers 2.x는 모듈 이름에 testcontainers- 접두사가 붙는다 (옛 이름 postgresql은 1.21.x에서 멈춤).
 	// 버전은 Spring Boot가 관리하므로 적지 않는다 → 코어와 모듈이 항상 같은 버전으로 맞춰진다
 	testImplementation("org.testcontainers:testcontainers-postgresql")
+	// 테스트가 RabbitMQ 컨테이너를 띄울 때 쓴다 (PostgreSQL과 같은 방식). 메시지를 주고받는 테스트에서 사용한다.
+	testImplementation("org.testcontainers:testcontainers-rabbitmq")
 	testImplementation("org.springframework.boot:spring-boot-webmvc-test")
 	testImplementation("org.mockito.kotlin:mockito-kotlin:6.3.0")
 	testImplementation("org.jetbrains.kotlin:kotlin-test-junit5")
