@@ -51,26 +51,63 @@ class RabbitMessagePublisher(
     }
 
     /**
-     * 메시지를 보내고 브로커의 확인 응답을 기다린다. 브로커가 메시지를 큐에 넣었을 때만 정상으로 끝난다.
+     * 메시지 하나를 보내고 브로커의 확인 응답을 기다린다. 브로커가 메시지를 큐에 넣었을 때만 정상으로 끝난다.
+     * 예외를 내는 경우는 awaitConfirm을 참고한다. 브로커에 접속할 수 없을 때도 예외를 낸다.
+     */
+    override fun publish(destination: String, payload: String) {
+        publishAll(listOf(OutgoingMessage(destination, payload))).single().getOrThrow()
+    }
+
+    /**
+     * 메시지 여러 개를 한 번에 보낸다 (메시지 큐 실습 8단계).
+     *
+     * 1단계에서 메시지를 모두 내보낸다. 확인 응답은 기다리지 않는다.
+     * 2단계에서 확인 응답을 차례로 받는다. 브로커는 그 사이에 응답을 보내고 있으므로, 대부분 이미 와 있다.
+     * 메시지 50개를 보낼 때 "보내고 기다리기"를 50번 하지 않는다. 한 번 보내고 한 번 기다린다.
      *
      * RabbitMQ에서 보내는 쪽은 큐가 아니라 교환기(exchange)로 메시지를 보낸다.
      * 기본 교환기(이름이 빈 문자열)는 라우팅 키와 이름이 같은 큐에 메시지를 넣는다. 그래서 라우팅 키로 큐 이름을 준다.
      *
-     * CorrelationData: 이 발행의 확인 응답을 받는 창구다. 응답은 다른 스레드로 나중에 온다.
-     * future가 그 응답을 전달한다. 여기서는 응답이 올 때까지 기다린다.
+     * invoke: 블록 안의 발행을 모두 같은 채널로 보낸다.
+     * 채널은 브로커와의 연결 하나를 나눠 쓰는 통로다. 브로커는 한 채널로 온 메시지의 순서를 지킨다.
+     * invoke 없이 이어서 보내면 발행마다 다른 채널을 쓸 수 있다. 확인 응답을 기다리는 채널은 다시 쓰지 못하기 때문이다.
+     * 그러면 채널을 여는 비용이 들고, 메시지의 순서도 보장되지 않는다.
+     *
+     * CorrelationData: 발행 하나의 확인 응답을 받는 창구다. 응답은 다른 스레드로 나중에 온다.
+     */
+    override fun publishAll(messages: List<OutgoingMessage>): List<Result<Unit>> {
+        if (messages.isEmpty()) return emptyList()
+
+        // 1단계: 모두 내보낸다. 브로커에 접속할 수 없으면 여기서 예외가 난다.
+        val pending: List<CorrelationData> = rabbitTemplate.invoke { operations ->
+            messages.map { message ->
+                CorrelationData().also {
+                    operations.convertAndSend(DEFAULT_EXCHANGE, message.destination, message.payload, it)
+                }
+            }
+        }
+
+        // 2단계: 확인 응답을 받는다. 기다리는 시간의 한도는 묶음 전체에 한 번만 적용한다.
+        val deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(confirmTimeoutMs)
+        return messages.zip(pending) { message, correlationData ->
+            runCatching { awaitConfirm(message.destination, correlationData, deadlineNanos) }
+        }
+    }
+
+    /**
+     * 발행 하나의 확인 응답을 기다리고, 브로커가 메시지를 큐에 넣지 못했으면 예외를 낸다.
      *
      * 예외를 내는 경우:
-     * - 브로커에 접속할 수 없다 (convertAndSend가 예외를 낸다).
      * - 브로커가 nack을 보냈다.
      * - 브로커가 메시지를 돌려보냈다 (반환). 넣을 큐가 없다. 큐 이름이 틀렸거나 큐가 지워졌다.
      * - 확인 응답이 시간 안에 오지 않았다. 브로커가 메시지를 받았는지는 알 수 없다.
      *   부르는 쪽이 다시 보내면 같은 메시지가 두 번 갈 수 있다 (최소 한 번).
      */
-    override fun publish(destination: String, payload: String) {
-        val correlationData = CorrelationData()
-        rabbitTemplate.convertAndSend(DEFAULT_EXCHANGE, destination, payload, correlationData)
+    private fun awaitConfirm(destination: String, correlationData: CorrelationData, deadlineNanos: Long) {
+        val remainingNanos = (deadlineNanos - System.nanoTime()).coerceAtLeast(0)
         val confirm = try {
-            correlationData.future.get(confirmTimeoutMs, TimeUnit.MILLISECONDS)
+            // 응답이 이미 와 있으면 남은 시간이 0이어도 바로 받는다
+            correlationData.future.get(remainingNanos, TimeUnit.NANOSECONDS)
         } catch (e: TimeoutException) {
             throw AmqpException("브로커의 확인 응답이 ${confirmTimeoutMs}ms 안에 오지 않음: destination=$destination", e)
         } catch (e: InterruptedException) {

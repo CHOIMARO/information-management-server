@@ -14,7 +14,8 @@ import org.springframework.transaction.event.TransactionalEventListener
  *
  * 메시지를 보내는 계기는 두 가지다.
  * - 커밋 직후(onMessageAdded): 메시지를 저장한 트랜잭션이 커밋되면 바로 보낸다. 평소에는 이 길로 나간다.
- * - 주기 실행(relay): 바로 보내지 못한 메시지를 다시 보낸다. 브로커가 꺼져 있었거나, 커밋 직후에 서버가 멈춘 경우다.
+ * - 주기 실행(relay): 바로 보내지 못한 메시지를 다시 보낸다.
+ *   브로커가 꺼져 있었거나, 커밋 직후에 서버가 멈췄거나, 브로커가 그 메시지를 큐에 넣지 못한 경우다.
  *
  * 서버가 여러 대여도 같은 메시지를 함께 보내지 않는다. 메시지를 읽을 때 행을 잠근다 (for update skip locked).
  *
@@ -32,7 +33,7 @@ class OutboxRelay(
     private val log = LoggerFactory.getLogger(OutboxRelay::class.java)
 
     /**
-     * 아직 보내지 않은 메시지를 모두 보낸다.
+     * 보낼 때가 된 메시지를 모두 보낸다.
      * fixedDelay: 이전 실행이 끝난 뒤 지정한 시간(기본 10초)이 지나면 다시 실행한다.
      * 테스트는 initial-delay를 길게 잡아 자동 실행을 막고, 필요할 때 이 메서드를 직접 부른다.
      */
@@ -42,8 +43,8 @@ class OutboxRelay(
     )
     fun relay() {
         try {
-            // 한 묶음을 가득 채워 보냈으면 메시지가 더 남았을 수 있다. 남은 것이 없을 때까지 반복한다.
-            while (outbox.publishPending() == Outbox.BATCH_SIZE) {
+            // 한 묶음을 가득 채웠으면 메시지가 더 남았을 수 있다. 남은 것이 없을 때까지 반복한다.
+            while (outbox.publishPending()) {
                 // 반복 조건이 일을 한다
             }
         } catch (e: Exception) {

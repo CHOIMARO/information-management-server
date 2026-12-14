@@ -9,7 +9,9 @@ import java.time.LocalDateTime
 interface OutboxMessageRepository : JpaRepository<OutboxMessage, Long> {
 
     /**
-     * 아직 보내지 않은 메시지를 오래된 것부터 가져오고 그 행들을 잠근다.
+     * 보낼 때가 된 메시지를 오래된 것부터 가져오고 그 행들을 잠근다.
+     * 보낼 때가 된 메시지: 아직 보내지 않았고, 다음 시도 시각이 지난 메시지.
+     * 보내지 못해서 다음 시도 시각을 미룬 메시지는 그 시각까지 빠진다. 그래서 뒤의 메시지를 막지 않는다.
      *
      * for update: 트랜잭션이 끝날 때까지 이 행들을 다른 트랜잭션이 가져가지 못하게 잠근다.
      * skip locked: 다른 트랜잭션이 이미 잠근 행은 기다리지 않고 건너뛴다.
@@ -19,13 +21,14 @@ interface OutboxMessageRepository : JpaRepository<OutboxMessage, Long> {
         value = """
             select * from outbox_messages
             where published_at is null
+              and next_attempt_at <= :now
             order by id
             limit :limit
             for update skip locked
         """,
         nativeQuery = true,
     )
-    fun findUnpublishedForUpdate(@Param("limit") limit: Int): List<OutboxMessage>
+    fun findDueForUpdate(@Param("now") now: LocalDateTime, @Param("limit") limit: Int): List<OutboxMessage>
 
     /**
      * 기준 시각보다 먼저 보낸 메시지를 지우고, 지운 행의 수를 돌려준다 (정리 배치용).

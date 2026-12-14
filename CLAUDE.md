@@ -73,10 +73,13 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   OutboxRelay가 커밋 직후(@TransactionalEventListener, 다른 스레드)와 10초 주기(@Scheduled, for update skip locked)로
   MessagePublisher(인터페이스 → RabbitMessagePublisher)를 통해 보내고 published_at을 기록한다.
   RabbitMessagePublisher는 발행 확인(publisher confirms)으로 브로커의 ack를 받은 뒤에만 발행을 성공으로 본다
-  (nack·시간 초과는 예외). 넣을 큐가 없어서 브로커가 돌려보낸 메시지(반환, publisher returns)도 예외로 본다.
+  (nack·시간 초과는 실패). 넣을 큐가 없어서 브로커가 돌려보낸 메시지(반환, publisher returns)도 실패로 본다.
   `spring.rabbitmq.publisher-confirm-type=correlated`와 `spring.rabbitmq.publisher-returns=true`가 필수이고,
-  없으면 서버가 시작하지 않는다. 전달자는 id 순서로 보내고 첫 실패에서 멈춘다.
-  그래서 보내지 못하는 메시지 하나(예: 큐 이름이 틀림)가 뒤의 메시지를 모두 막는다.
+  없으면 서버가 시작하지 않는다.
+  전달자는 보낼 때가 된 메시지를 한 묶음(50개)씩 한 번에 보내고(MessagePublisher.publishAll, 한 채널), 결과를 메시지마다 기록한다.
+  브로커가 큐에 넣지 못한 메시지는 다음 시도 시각(next_attempt_at)을 10초부터 두 배씩(한도 5분) 미루고 계속 다시 보낸다 (포기하지 않는다).
+  그동안 뒤의 메시지는 그대로 나간다. 브로커에 접속할 수 없을 때는 미루지 않는다.
+  보내지 못한 메시지는 나중에 나가므로 도착 순서는 보장하지 않는다. 받는 쪽은 순서에 기대지 않고 DB의 상태로 판단한다.
   전달 보장은 "최소 한 번"이다. 받는 쪽은 같은 메시지를 두 번 받아도 한 번만 처리해야 한다.
   보낸 행은 매일 04시 30분 @Scheduled 배치(OutboxCleanupScheduler)가 보관 기간(outbox.cleanup.retention-days, 7일) 뒤에 지운다.
   아직 보내지 않은 행은 지우지 않는다. 테스트는 OutboxRelay.relay()를 직접 부른다 (`OutboxTest`, `OutboxCleanupTest`).

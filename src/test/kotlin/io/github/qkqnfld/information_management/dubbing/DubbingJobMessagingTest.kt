@@ -1,9 +1,11 @@
 package io.github.qkqnfld.information_management.dubbing
 
 import io.github.qkqnfld.information_management.common.messaging.MessagePublisher
+import io.github.qkqnfld.information_management.common.messaging.Outbox
 import io.github.qkqnfld.information_management.common.messaging.OutboxMessage
 import io.github.qkqnfld.information_management.common.messaging.OutboxMessageRepository
 import io.github.qkqnfld.information_management.common.messaging.OutboxRelay
+import io.github.qkqnfld.information_management.common.messaging.OutgoingMessage
 import io.github.qkqnfld.information_management.dubbing.application.DubbingJobWorker
 import io.github.qkqnfld.information_management.dubbing.domain.DubbingJob
 import io.github.qkqnfld.information_management.dubbing.domain.DubbingJobStatus
@@ -40,6 +42,7 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.testcontainers.rabbitmq.RabbitMQContainer
 import java.time.Duration
+import java.time.LocalDateTime
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -79,6 +82,9 @@ class DubbingJobMessagingTest {
 
     @Autowired
     private lateinit var worker: DubbingJobWorker
+
+    @Autowired
+    private lateinit var outbox: Outbox
 
     @Autowired
     private lateinit var outboxRelay: OutboxRelay
@@ -236,22 +242,81 @@ class DubbingJobMessagingTest {
     }
 
     @Test
-    fun `넣을 큐가 없는 메시지는 보낼 편지함에 남고 큐가 생기면 나간다`() {
-        val queue = "test.missing.${System.nanoTime()}"
-        val message = outboxMessageRepository.save(OutboxMessage(destination = queue, payload = "큐를 기다리는 메시지"))
+    fun `넣을 큐가 없는 메시지는 뒤의 메시지를 막지 않고, 큐가 생기면 나간다`() {
+        val missingQueue = "test.missing.${System.nanoTime()}"
+        val existingQueue = "test.existing.${System.nanoTime()}"
+        amqpAdmin.declareQueue(QueueBuilder.durable(existingQueue).build())
+        val blocked = outboxMessageRepository.save(OutboxMessage(destination = missingQueue, payload = "큐를 기다리는 메시지"))
+        val behind = outboxMessageRepository.save(OutboxMessage(destination = existingQueue, payload = "뒤에 온 메시지"))
         try {
             outboxRelay.relay()
-            val waiting = assertNotNull(outboxMessageRepository.findByIdOrNull(message.id))
+
+            // 넣을 큐가 없는 메시지는 남는다. 실패를 한 번 기록한다.
+            val waiting = assertNotNull(outboxMessageRepository.findByIdOrNull(blocked.id))
             assertNull(waiting.publishedAt, "큐에 들어가지 않은 메시지가 보냄으로 표시되었다")
+            assertEquals(1, waiting.attempts)
+            // 뒤의 메시지는 같은 전달에서 나간다
+            assertNotNull(outboxMessageRepository.findByIdOrNull(behind.id)?.publishedAt, "앞의 메시지가 뒤의 메시지를 막았다")
+            assertEquals("뒤에 온 메시지", rabbitTemplate.receiveAndConvert(existingQueue, RECEIVE_TIMEOUT_MS))
 
-            amqpAdmin.declareQueue(QueueBuilder.durable(queue).build())
-            outboxRelay.relay()
+            // 큐를 만든다. 다음 시도 시각이 지나면 남은 메시지가 나간다.
+            amqpAdmin.declareQueue(QueueBuilder.durable(missingQueue).build())
+            outbox.publishPending(now = LocalDateTime.now().plusMinutes(1))
 
-            assertNotNull(outboxMessageRepository.findByIdOrNull(message.id)?.publishedAt, "큐가 생긴 뒤에도 메시지가 나가지 않았다")
-            assertEquals("큐를 기다리는 메시지", rabbitTemplate.receiveAndConvert(queue, RECEIVE_TIMEOUT_MS))
+            assertNotNull(outboxMessageRepository.findByIdOrNull(blocked.id)?.publishedAt, "큐가 생긴 뒤에도 메시지가 나가지 않았다")
+            assertEquals("큐를 기다리는 메시지", rabbitTemplate.receiveAndConvert(missingQueue, RECEIVE_TIMEOUT_MS))
         } finally {
-            // 보내지 못한 행은 뒤의 메시지를 막는다. 그래서 테스트가 실패해도 행과 큐를 지운다.
-            outboxMessageRepository.deleteById(message.id)
+            outboxMessageRepository.deleteAllByIdInBatch(listOf(blocked.id, behind.id))
+            amqpAdmin.deleteQueue(missingQueue)
+            amqpAdmin.deleteQueue(existingQueue)
+        }
+    }
+
+    // ==================== 여러 메시지를 한 번에 보내기 ====================
+
+    @Test
+    fun `여러 메시지를 한 번에 보내면 브로커가 메시지마다 결과를 알려 주고 순서를 지킨다`() {
+        val queue = "test.batch.${System.nanoTime()}"
+        val fullQueue = "test.batch.full.${System.nanoTime()}"
+        val missingQueue = "test.batch.missing.${System.nanoTime()}"
+        amqpAdmin.declareQueue(QueueBuilder.durable(queue).build())
+        amqpAdmin.declareQueue(QueueBuilder.durable(fullQueue).maxLength(1).overflow(QueueBuilder.Overflow.rejectPublish).build())
+        try {
+            val results = messagePublisher.publishAll(
+                listOf(
+                    OutgoingMessage(queue, "1번"),
+                    OutgoingMessage(fullQueue, "가득 차기 전"),
+                    OutgoingMessage(fullQueue, "가득 찬 뒤"),
+                    OutgoingMessage(missingQueue, "갈 곳 없는 메시지"),
+                    OutgoingMessage(queue, "2번"),
+                    OutgoingMessage(queue, "3번"),
+                ),
+            )
+
+            // 가득 찬 큐는 nack, 없는 큐는 반환이다. 실패한 메시지 뒤의 메시지도 큐에 들어간다.
+            assertEquals(listOf(true, true, false, false, true, true), results.map { it.isSuccess })
+            assertEquals(
+                listOf("1번", "2번", "3번"),
+                List(3) { rabbitTemplate.receiveAndConvert(queue, RECEIVE_TIMEOUT_MS) },
+            )
+        } finally {
+            amqpAdmin.deleteQueue(queue)
+            amqpAdmin.deleteQueue(fullQueue)
+        }
+    }
+
+    @Test
+    fun `많은 메시지를 한 번에 보내도 모두 확인을 받고 순서가 바뀌지 않는다`() {
+        val queue = "test.batch.many.${System.nanoTime()}"
+        amqpAdmin.declareQueue(QueueBuilder.durable(queue).build())
+        try {
+            val payloads = List(500) { "메시지 $it" }
+
+            val results = messagePublisher.publishAll(payloads.map { OutgoingMessage(queue, it) })
+
+            assertTrue(results.all { it.isSuccess }, "확인을 받지 못한 메시지가 있다")
+            assertEquals(payloads, List(500) { rabbitTemplate.receiveAndConvert(queue, RECEIVE_TIMEOUT_MS) })
+        } finally {
             amqpAdmin.deleteQueue(queue)
         }
     }

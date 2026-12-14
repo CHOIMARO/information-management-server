@@ -16,6 +16,7 @@ import java.time.LocalDateTime
  * 해결: 메시지를 브로커로 바로 보내지 않는다. "보낼 메시지"를 DB의 행으로 저장한다 (add).
  * 이 저장은 도메인의 변경과 같은 트랜잭션에서 한다. 그래서 둘 다 저장되거나, 둘 다 저장되지 않는다.
  * 저장한 메시지는 전달자(OutboxRelay)가 브로커로 보낸다 (publishPending).
+ * 보내지 못한 메시지는 간격을 늘려 가며 다시 보낸다. 다른 메시지를 막지 않는다.
  *
  * 이 클래스는 여러 도메인의 Service가 함께 쓰는 공용 부품이다 (TokenCipher와 같은 위치).
  * 유스케이스를 가진 Service가 아니다. 그래서 "Service끼리 서로 호출하지 않는다"는 규칙의 대상이 아니다.
@@ -48,37 +49,55 @@ class Outbox(
     }
 
     /**
-     * 아직 보내지 않은 메시지를 오래된 것부터 한 묶음 보내고, 보낸 메시지에 표시한다. OutboxRelay가 부른다.
+     * 보낼 때가 된 메시지를 오래된 것부터 한 묶음 보내고, 메시지마다 결과를 기록한다. OutboxRelay가 부른다.
+     *
+     * 묶음의 메시지를 한 번에 내보내고 결과를 한꺼번에 받는다 (MessagePublisher.publishAll, 메시지 큐 실습 8단계).
+     * 메시지를 하나 보내고 결과를 기다리는 일을 반복하지 않는다. 그래서 행을 잠그고 있는 시간이 짧다.
+     *
+     * 결과는 메시지마다 따로 기록한다.
+     * - 브로커가 큐에 넣은 메시지: 보냄으로 표시한다.
+     * - 큐에 넣지 못한 메시지: 다음 시도 시각을 뒤로 미룬다 (OutboxMessage.markFailed). 뒤의 메시지는 그대로 나간다.
+     *   그래서 보낼 수 없는 메시지 하나(예: 큐 이름이 틀림)가 다른 메시지를 막지 않는다.
+     * - 브로커에 접속할 수 없는 경우: 아무것도 기록하지 않는다. 메시지의 문제가 아니므로 다음 시도 시각도 미루지 않는다.
+     *   브로커가 돌아오면 다음 전달에서 모두 나간다.
+     *
+     * 순서: 넣은 순서대로 내보낸다. 다만 보내지 못한 메시지는 나중에 다시 나가므로 뒤의 메시지보다 늦게 도착한다.
+     * 받는 쪽은 메시지가 도착한 순서에 기대지 않는다. 기준은 DB의 상태다 (예: DubbingJobService.claim).
      *
      * 브로커 호출을 트랜잭션 안에서 한다. 메시지 행을 잠근 채로 보내야 다른 서버가 같은 메시지를 보내지 않는다.
      * 더빙 합성(수십 초)과 달리 발행은 짧게 끝난다. 그래서 DB 연결을 오래 쥐지 않는다.
      *
-     * 보내다가 실패하면 그만둔다. 앞에서 보낸 메시지의 표시는 커밋한다. 실패한 메시지와 그 뒤의 메시지는 남는다.
-     * 한 메시지가 계속 실패하면 그 뒤의 메시지도 나가지 못한다. 그런 메시지를 건너뛰는 기능은 아직 없다.
-     *
      * 브로커로 보낸 뒤 커밋하기 전에 서버가 멈추면, 표시가 남지 않는다. 그 메시지는 다음에 한 번 더 나간다.
      *
-     * @return 보낸 메시지 수. BATCH_SIZE와 같으면 아직 남은 메시지가 있을 수 있다
+     * @return 보낼 때가 된 메시지가 더 남았을 수 있으면 true
      */
     @Transactional
-    fun publishPending(now: LocalDateTime = LocalDateTime.now()): Int {
-        val messages = outboxMessageRepository.findUnpublishedForUpdate(BATCH_SIZE)
-        var published = 0
-        for (message in messages) {
-            try {
-                messagePublisher.publish(message.destination, message.payload)
-            } catch (e: Exception) {
-                // 브로커에 접속할 수 없으면 남은 메시지도 실패한다
-                log.warn(
-                    "메시지를 보내지 못함. 다음 전달에서 다시 시도: id={}, destination={}, cause={}",
-                    message.id, message.destination, e.toString(),
-                )
-                break
-            }
-            message.markPublished(now)
-            published++
+    fun publishPending(now: LocalDateTime = LocalDateTime.now()): Boolean {
+        val messages = outboxMessageRepository.findDueForUpdate(now, BATCH_SIZE)
+        if (messages.isEmpty()) return false
+
+        val results = try {
+            messagePublisher.publishAll(messages.map { OutgoingMessage(it.destination, it.payload) })
+        } catch (e: Exception) {
+            log.warn("브로커로 보내지 못함. 다음 전달에서 다시 시도: count={}, cause={}", messages.size, e.toString())
+            return false
         }
-        return published
+        check(results.size == messages.size) { "결과의 수가 메시지의 수와 다릅니다: ${results.size} != ${messages.size}" }
+
+        messages.zip(results).forEach { (message, result) ->
+            val failure = result.exceptionOrNull()
+            if (failure == null) {
+                message.markPublished(now)
+            } else {
+                message.markFailed(now)
+                log.warn(
+                    "메시지를 보내지 못함. {} 뒤에 다시 시도: id={}, destination={}, attempts={}, cause={}",
+                    message.nextAttemptAt, message.id, message.destination, message.attempts, failure.toString(),
+                )
+            }
+        }
+        // 묶음을 가득 채웠으면 더 남았을 수 있다. 보내지 못한 메시지는 다음 시도 시각이 미뤄져서 다시 읽히지 않는다.
+        return messages.size == BATCH_SIZE
     }
 
     companion object {
