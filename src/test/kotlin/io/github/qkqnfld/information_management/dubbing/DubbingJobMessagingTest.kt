@@ -44,13 +44,14 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 
 /**
  * 더빙 작업 메시지 흐름 통합 테스트 (메시지 큐 실습).
  *
  * 다른 테스트는 브로커 없이 돈다 (전달자와 리스너를 꺼 둔다). 이 테스트만 진짜 RabbitMQ를 쓴다.
  * 그래서 "작업 접수 → 보낼 편지함 → 전달자 → 브로커 → 리스너 수신 → 작업 처리"가 실제로 이어지는지 확인한다.
- * 브로커가 하는 일(대기 큐에서 작업 큐로 옮기기, 거절한 메시지를 DLQ로 옮기기, 발행 확인 응답)도 여기서만 확인할 수 있다.
+ * 브로커가 하는 일(대기 큐에서 작업 큐로 옮기기, 거절한 메시지를 DLQ로 옮기기, 발행 확인 응답, 반환)도 여기서만 확인할 수 있다.
  * TTS 업체(TtsClient)와 S3(AudioStorage)는 여기서도 가짜다.
  *
  * 브로커는 Testcontainers가 컨테이너로 띄운다 (Docker 필요). 로컬의 compose 브로커와는 별개다.
@@ -197,6 +198,37 @@ class DubbingJobMessagingTest {
                 messagePublisher.publish(queue, "2번")
             }
         } finally {
+            amqpAdmin.deleteQueue(queue)
+        }
+    }
+
+    // ==================== 반환 ====================
+    // 넣을 큐가 없으면 브로커는 메시지를 돌려보내고 ack를 보낸다. 반환을 쓰지 않으면 이 발행은 성공으로 보인다.
+
+    @Test
+    fun `넣을 큐가 없으면 발행이 예외로 끝난다`() {
+        assertFailsWith<AmqpException> {
+            messagePublisher.publish("test.missing.${System.nanoTime()}", "갈 곳 없는 메시지")
+        }
+    }
+
+    @Test
+    fun `넣을 큐가 없는 메시지는 보낼 편지함에 남고 큐가 생기면 나간다`() {
+        val queue = "test.missing.${System.nanoTime()}"
+        val message = outboxMessageRepository.save(OutboxMessage(destination = queue, payload = "큐를 기다리는 메시지"))
+        try {
+            outboxRelay.relay()
+            val waiting = assertNotNull(outboxMessageRepository.findByIdOrNull(message.id))
+            assertNull(waiting.publishedAt, "큐에 들어가지 않은 메시지가 보냄으로 표시되었다")
+
+            amqpAdmin.declareQueue(QueueBuilder.durable(queue).build())
+            outboxRelay.relay()
+
+            assertNotNull(outboxMessageRepository.findByIdOrNull(message.id)?.publishedAt, "큐가 생긴 뒤에도 메시지가 나가지 않았다")
+            assertEquals("큐를 기다리는 메시지", rabbitTemplate.receiveAndConvert(queue, RECEIVE_TIMEOUT_MS))
+        } finally {
+            // 보내지 못한 행은 뒤의 메시지를 막는다. 그래서 테스트가 실패해도 행과 큐를 지운다.
+            outboxMessageRepository.deleteById(message.id)
             amqpAdmin.deleteQueue(queue)
         }
     }
