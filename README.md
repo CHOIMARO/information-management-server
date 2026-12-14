@@ -46,7 +46,8 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
   - AI 목소리: 서버가 정한 4종 (서현, 서연, 진우, 태우)
   - 내 목소리: 회원이 녹음 파일로 복제한 목소리 (회원당 1개, 복제 동의 필수)
 - 읽기 속도는 배율(0.5~2.0)로 지정한다.
-- 더빙 요청은 비동기로 처리한다. 서버는 `202`로 접수만 하고, Worker가 합성해 S3에 올린다.
+- 더빙 요청은 비동기로 처리한다. 서버는 `202`로 접수만 하고, 작업 id를 메시지 큐(RabbitMQ)로 보낸다.
+- 메시지를 받은 Worker가 합성해 S3에 올린다.
 - 앱은 결과 파일을 presigned URL(서명된 임시 URL, 10분)로 받는다.
 
 ### 메모 (제거 예정)
@@ -63,21 +64,22 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 | 프레임워크 | Spring Boot 4.2 (Web MVC, Data JPA, Security, Validation) |
 | DB | PostgreSQL 17, Flyway (스키마 버전 관리) |
 | 조회 | Spring Data JPA, Kotlin JDSL 3.8 (조건 조합 검색) |
+| 메시지 큐 | RabbitMQ 4, Spring AMQP (발행 확인·반환), 아웃박스 패턴 |
 | 인증 | JJWT 0.13 (JWT 발급·검증), SNS 공개키(JWKS) 서명 검증 |
 | 외부 연동 | Typecast TTS, AWS S3 (AWS SDK v2) |
 | API 문서 | springdoc-openapi 3.2 (Swagger UI) |
-| 테스트 | JUnit 6, Testcontainers(PostgreSQL), MockMvc, mockito-kotlin |
+| 테스트 | JUnit 6, Testcontainers(PostgreSQL, RabbitMQ), MockMvc, mockito-kotlin |
 | 빌드·배포 | Gradle 9.7, Docker, GitHub Actions, GHCR, AWS EC2·RDS·SSM |
 
 ## 빠른 시작
 
 ### 준비물
 
-- Docker (로컬 DB와 테스트에 필요하다)
+- Docker (로컬 DB, 메시지 브로커, 테스트에 필요하다)
 - JDK 17 이상 (Gradle을 실행하는 데 필요하다)
 - 컴파일과 실행에 쓰는 Java 21은 Gradle toolchain이 자동으로 받는다.
 
-### 로컬에서 실행 (앱은 Gradle, DB는 Docker)
+### 로컬에서 실행 (앱은 Gradle, DB와 브로커는 Docker)
 
 1. PostgreSQL 컨테이너를 띄운다.
 
@@ -85,21 +87,29 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
    docker compose up -d db
    ```
 
-2. 서버를 실행한다. `JWT_SECRET`은 필수다.
+2. RabbitMQ 컨테이너를 띄운다. 더빙 작업을 처리하는 데 필요하다.
+
+   ```bash
+   docker compose --profile mq up -d rabbitmq
+   ```
+
+3. 서버를 실행한다. `JWT_SECRET`은 필수다.
 
    ```bash
    JWT_SECRET=$(openssl rand -base64 48) ./gradlew bootRun
    ```
 
-3. 공개 API로 동작을 확인한다. `200`과 목소리 목록이 오면 정상이다.
+4. 공개 API로 동작을 확인한다. `200`과 목소리 목록이 오면 정상이다.
 
    ```bash
    curl -i http://localhost:8080/dubbing-options
    ```
 
-4. API 문서를 연다: <http://localhost:8080/swagger-ui.html>
+5. API 문서를 연다: <http://localhost:8080/swagger-ui.html>
 
 - 서버가 시작할 때 Flyway가 스키마를 자동으로 만든다.
+- RabbitMQ가 없어도 서버는 시작한다. 그때 더빙 작업은 `PENDING`으로 남고, 브로커가 뜨면 처리된다.
+- RabbitMQ 관리 화면은 <http://localhost:15672>다. 계정은 [compose.yaml](compose.yaml)에 있다.
 - 주의: `JWT_SECRET`을 실행할 때마다 새로 만들면 이전에 발급한 토큰은 무효가 된다. 토큰을 유지하려면 같은 값을 쓴다.
 - SNS 로그인과 더빙은 해당 환경변수를 넣어야 동작한다. [환경변수](#환경변수)를 본다.
 
@@ -110,6 +120,7 @@ JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
 ```
 
 - 호스트 포트는 `APP_PORT`로 바꾼다. 예: `APP_PORT=8082`.
+- 주의: 이 명령은 RabbitMQ를 띄우지 않는다. 앱 컨테이너에 브로커 주소를 넘기는 설정도 없다. 그래서 이 방식에서는 더빙 작업이 `PENDING`으로 남는다.
 - 중지는 `docker compose down`이다. 데이터는 volume에 남는다.
 - 데이터까지 지우려면 `docker compose down -v`를 쓴다.
 
@@ -130,6 +141,8 @@ JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
 | `JWT_SECRET` | JWT 서명 키 (32바이트 이상) | **서버가 시작하지 않는다** |
 | `SPRING_DATASOURCE_URL` | DB 주소 | 로컬 compose DB(`localhost:5432`)를 쓴다 |
 | `SPRING_DATASOURCE_USERNAME`, `SPRING_DATASOURCE_PASSWORD` | DB 계정 | 로컬 compose DB의 계정을 쓴다 |
+| `SPRING_RABBITMQ_HOST`, `SPRING_RABBITMQ_PORT` | RabbitMQ 주소 | 로컬 compose 브로커(`localhost:5672`)를 쓴다 |
+| `SPRING_RABBITMQ_USERNAME`, `SPRING_RABBITMQ_PASSWORD` | RabbitMQ 계정 | 로컬 compose 브로커의 계정을 쓴다 |
 | `KAKAO_APP_ID` | 카카오 토큰이 우리 앱에서 발급됐는지 확인 | 카카오 로그인을 모두 거절한다 |
 | `KAKAO_ADMIN_KEY` | 탈퇴할 때 카카오 연결 끊기 | 카카오 연결 끊기가 실패한다 |
 | `GOOGLE_CLIENT_IDS` | 구글 idToken의 `aud` 허용 목록 (Web 클라이언트 ID) | 구글 로그인을 모두 거절한다 |
@@ -220,6 +233,7 @@ io.github.qkqnfld.information_management
 ├── common/
 │   ├── config/           # OpenAPI, S3, JDSL 설정
 │   ├── exception/        # 도메인 예외의 공통 부모 (NotFoundException 등)
+│   ├── messaging/        # MessagePublisher(브로커 발행), Outbox·OutboxRelay(아웃박스 패턴)
 │   ├── presentation/     # ErrorResponse, PageResponse, GlobalExceptionHandler
 │   └── security/         # SecurityConfig, JWT 필터·발급, TokenCipher
 ├── member/               # 인증, 회원, 탈퇴
@@ -234,7 +248,7 @@ io.github.qkqnfld.information_management
 | `presentation` | `~Controller`, `~Request`·`~Response` DTO |
 | `application` | `~Service`(트랜잭션 경계), 필요할 때만 `~Facade`, Worker, 스케줄러 |
 | `domain` | `@Entity`, enum, 도메인 예외 |
-| `infrastructure` | Spring Data 리포지토리, 외부 API 클라이언트 |
+| `infrastructure` | Spring Data 리포지토리, 외부 API 클라이언트, 큐 선언(`DubbingQueueConfig`) |
 
 ### 의존성 규칙
 
@@ -262,43 +276,96 @@ io.github.qkqnfld.information_management
 
 ## 핵심 설계
 
-### 더빙: DB를 큐로 쓰는 비동기 처리
+### 더빙: 메시지 큐로 처리하는 비동기 작업
 
 TTS 합성은 수 초에서 수십 초가 걸린다. 그래서 HTTP 요청 안에서 합성하지 않는다.
+서버는 작업을 저장하고, 작업 id를 RabbitMQ 큐로 보낸다. Worker는 그 메시지를 받아 작업을 처리한다.
 
 ```mermaid
 sequenceDiagram
     participant App as 앱
     participant API as 서버 API
     participant DB as PostgreSQL
+    participant Relay as OutboxRelay
+    participant MQ as RabbitMQ
     participant Worker as DubbingJobWorker
     participant TTS as Typecast
     participant S3 as S3
 
     App->>API: POST /dubbing-jobs
-    API->>DB: 작업 저장 (PENDING)
+    API->>DB: 작업(PENDING)과 메시지를 한 트랜잭션으로 저장
     API-->>App: 202 Accepted + Location
-    loop 1초 간격
-        Worker->>DB: 작업 가져오기 (for update skip locked)
-        DB-->>Worker: 작업 1건 (PROCESSING)
-        Worker->>TTS: 합성 요청
-        TTS-->>Worker: mp3
-        Worker->>S3: 업로드
-        Worker->>DB: 완료 기록 (COMPLETED)
-    end
+    Relay->>DB: 보낼 메시지 읽기
+    Relay->>MQ: 작업 id 발행 (dubbing.jobs)
+    MQ-->>Relay: 확인 응답 (ack)
+    Relay->>DB: 보낸 시각 기록
+    MQ->>Worker: 작업 id 전달
+    Worker->>DB: 작업 행 잠금, 상태 확인 (PROCESSING)
+    Worker->>TTS: 합성 요청
+    TTS-->>Worker: mp3
+    Worker->>S3: 업로드
+    Worker->>DB: 완료 기록 (COMPLETED)
     App->>API: GET /dubbing-jobs/{id}
     API-->>App: status, audioUrl (presigned URL)
     App->>S3: 파일 다운로드
 ```
 
+큐는 세 개다.
+
+| 큐 | 역할 |
+|---|---|
+| `dubbing.jobs` | 처리할 작업의 id가 들어온다. Worker가 이 큐에서 메시지를 받는다 |
+| `dubbing.jobs.wait` | 다시 시도할 작업의 메시지가 기다린다. 수명(TTL, 10초)이 지나면 브로커가 메시지를 `dubbing.jobs`로 옮긴다 |
+| `dubbing.jobs.dlq` | 처리할 수 없는 메시지가 모인다 (DLQ, Dead Letter Queue) |
+
+```mermaid
+flowchart LR
+    api["서버 API"] -->|"새 작업"| outbox["보낼 편지함"]
+    worker["DubbingJobWorker"] -->|"일시적인 실패"| outbox
+    outbox --> jobs["dubbing.jobs"]
+    outbox --> wait["dubbing.jobs.wait"]
+    wait -->|"10초 뒤"| jobs
+    jobs --> worker
+    jobs -->|"처리할 수 없는 메시지"| dlq["dubbing.jobs.dlq"]
+```
+
+- 기준은 DB의 상태이고 메시지는 신호다. Worker는 메시지를 받으면 작업 행을 잠그고 상태를 확인한다 (`DubbingJobService.claim`).
+- 그래서 같은 메시지가 두 번 와도 작업은 한 번만 시작한다.
 - Worker는 합성과 업로드를 트랜잭션 밖에서 한다. 긴 외부 호출 동안 DB 커넥션을 잡지 않기 위해서다.
-- 작업 가져오기는 `for update skip locked`를 쓴다. 여러 Worker가 같은 작업을 중복 처리하지 않는다.
+- Worker는 메시지를 한 번에 1개만 받는다 (`prefetch=1`). 합성 하나가 오래 걸리기 때문이다.
 - 일시적인 오류(429, 5xx, 네트워크 오류, S3 업로드 실패)는 3번까지 시도한다.
+  - 서버는 작업에 다음 시도 시각(`next_attempt_at`)을 기록하고, 대기 큐로 메시지를 보낸다.
+  - 다음 시도 시각 전에 온 메시지(중복)는 작업을 시작하지 못한다. 서버는 그 메시지를 대기 큐로 돌려보낸다.
 - 입력 오류와 업체의 거절(인증 실패, 크레딧 부족)은 바로 `FAILED`가 된다.
-- `PROCESSING`으로 5분 넘게 멈춘 작업은 Worker가 다시 가져온다. 서버가 처리 중에 멈춘 경우에 대비한다.
+- 처리할 수 없는 메시지(작업 id가 아닌 본문, 처리 중 DB 장애)는 DLQ로 간다. 같은 실패를 끝없이 반복하지 않는다.
+- 5분 넘게 멈춘 작업은 점검(30초 주기)이 찾아서 메시지를 다시 보낸다. 서버가 처리 중에 멈춘 경우에 대비하는 마지막 안전망이다.
 - S3 버킷은 비공개다. 파일은 서버를 거치지 않고 앱이 S3에서 직접 받는다.
 - `TtsClient` 인터페이스가 TTS 업체를 숨긴다. 업체를 바꿀 때는 구현체(`TypecastTtsClient`)만 교체한다.
 - 업체가 발급한 목소리 id는 앱에 노출하지 않는다. 앱이 그 값을 직접 보낼 수 있으면 남의 목소리로 합성할 수 있기 때문이다.
+
+### 메시지 발행: 아웃박스 패턴
+
+DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
+작업은 저장했는데 메시지를 보내지 못하면, 그 작업은 시작되지 않는다.
+그래서 메시지를 브로커로 바로 보내지 않고 DB에 먼저 저장한다 (`common/messaging`).
+
+1. Service가 `Outbox.add()`로 메시지를 보낼 편지함(`outbox_messages`)에 저장한다. 도메인의 변경과 같은 트랜잭션이다.
+2. 전달자(`OutboxRelay`)가 커밋 직후에 그 메시지를 브로커로 보낸다.
+3. 브로커가 메시지를 큐에 넣었다고 응답하면, 전달자가 보낸 시각(`published_at`)을 기록한다.
+4. 전달자는 10초마다 아직 보내지 못한 메시지를 다시 보낸다.
+
+- 전달자는 브로커의 응답을 두 가지로 확인한다.
+  - 발행 확인(publisher confirms): 브로커가 메시지마다 ack 또는 nack을 보낸다. nack과 시간 초과(5초)는 실패다.
+  - 반환(publisher returns): 넣을 큐가 없으면 브로커가 메시지를 돌려보낸다. 돌아온 메시지는 실패다.
+- 두 설정 중 하나라도 꺼져 있으면 서버가 시작하지 않는다. 사라진 메시지가 "보냄"으로 남는 일을 막는다.
+- 전달자는 메시지를 한 묶음(50개)씩 한 채널로 보내고, 결과를 메시지마다 기록한다.
+- 브로커가 큐에 넣지 못한 메시지만 다음 시도를 미룬다. 간격은 10초부터 두 배씩 늘고 한도는 5분이다.
+- 그동안 뒤의 메시지는 그대로 나간다. 보내지 못하는 메시지 하나가 다른 메시지를 막지 않는다.
+- 브로커에 접속할 수 없을 때는 미루지 않는다. 브로커가 돌아오면 바로 보낸다.
+- 전달 보장은 "최소 한 번"이다. 같은 메시지가 두 번 갈 수 있다. 받는 쪽은 DB의 상태를 확인해 한 번만 처리한다.
+- 도착 순서는 보장하지 않는다. 받는 쪽은 순서에 기대지 않는다.
+- 보낸 행은 보관 기간(7일)이 지나면 매일 04시 30분 배치(`OutboxCleanupScheduler`)가 지운다.
+- `MessagePublisher` 인터페이스가 발행하는 쪽에서 브로커를 숨긴다. 구현체는 `RabbitMessagePublisher`다.
 
 ### 인증: refresh 토큰 교체와 재사용 감지
 
@@ -339,6 +406,9 @@ sequenceDiagram
 | `V3__sns_only_login_and_withdrawal.sql` | 비밀번호 로그인 제거, 이메일 유니크 제거, 탈퇴 후처리 작업(`withdrawal_tasks`) |
 | `V4__dubbing_speed_and_voices.sql` | 더빙 속도 배율 추가, 동작 확인용 AI 목소리의 작업 행 삭제 |
 | `V5__refresh_token_rotation.sql` | refresh 토큰 해시 저장과 교체(`family_id`, `rotated_at`) |
+| `V6__create_outbox_messages.sql` | 보낼 편지함(`outbox_messages`) |
+| `V7__dubbing_job_next_attempt_at.sql` | 더빙 작업의 다음 시도 시각(`next_attempt_at`) |
+| `V8__outbox_message_retry.sql` | 보낼 편지함 메시지의 실패 횟수와 다음 시도 시각(`attempts`, `next_attempt_at`) |
 
 스키마를 바꾸는 절차:
 
@@ -354,11 +424,14 @@ sequenceDiagram
 ```
 
 - **Docker가 필요하다.** Testcontainers가 PostgreSQL 17 컨테이너를 자동으로 띄운다.
+- 브로커를 거치는 흐름은 `DubbingJobMessagingTest`가 RabbitMQ 컨테이너(Testcontainers)로 검증한다.
 - 운영과 같은 DB로 테스트한다. DB 방언 차이로 생기는 오류를 미리 잡는다.
 - API 테스트는 `@SpringBootTest` + MockMvc로 HTTP 요청부터 DB까지 통과시킨다.
-- 외부 연동(SNS 클라이언트, `TtsClient`, `AudioStorage`)은 `@MockitoBean`으로 대체한다.
+- 외부 연동(SNS 클라이언트, `TtsClient`, `AudioStorage`, `MessagePublisher`)은 `@MockitoBean`으로 대체한다.
 - 외부 API 클라이언트는 `MockRestServiceServer`로 단위 테스트한다.
-- Worker는 자동 실행을 막고, 테스트가 `processNext()`를 직접 호출한다.
+- 탈퇴 Worker는 자동 실행을 막고, 테스트가 `processNext()`를 직접 호출한다.
+- 더빙은 리스너의 자동 시작과 전달자를 끄고, 테스트가 `onJobMessage()`와 `OutboxRelay.relay()`를 직접 호출한다.
+- 서비스가 보낸 메시지는 `outbox_messages`의 행으로 확인한다.
 - 주의: 테스트용 `application.properties`는 main의 파일을 대체한다. main에 필수 속성을 추가하면 테스트 쪽에도 추가한다.
 
 ## CI와 배포
@@ -394,6 +467,7 @@ GitHub Actions 워크플로([.github/workflows/ci.yml](.github/workflows/ci.yml)
 전체 목록은 [docs/dubbing-todo.md](docs/dubbing-todo.md)에 있다. 출시 전에 필요한 항목은 아래와 같다.
 
 - 운영 환경 분리 (지금 EC2를 운영으로 전환, 도메인과 HTTPS 적용)
+- 개발·운영 서버의 RabbitMQ 준비 (지금은 로컬 실습용 브로커만 있다)
 - 회원별 하루 더빙 사용량 제한
 - 웹 탈퇴 요청 페이지
 - Apple 로그인의 `nonce` 필수화
