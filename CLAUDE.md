@@ -55,6 +55,9 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   트랜잭션 밖에서 합성 → S3 업로드 → 조회 시 presigned URL. 기준은 DB의 상태이고 메시지는 신호다
   (DubbingJobService.claim이 행을 잠그고 상태를 확인한다). 일시적인 실패는 대기 큐(dubbing.jobs.wait, TTL)를 거쳐 다시 시도하고,
   처리할 수 없는 메시지는 DLQ(dubbing.jobs.dlq)로 간다. 재시도 메시지도 보낼 편지함을 거친다.
+  다시 시도하려고 기다리는 작업에는 다음 시도 시각(DubbingJob.nextAttemptAt)을 기록한다. 그 작업의 상태는 새 작업과 같은 PENDING이다.
+  그 시각 전에 온 메시지(중복)는 작업을 시작하지 않고 대기 큐로 돌려보낸다. 그래서 중복 메시지가 재시도 대기를 건너뛰지 못한다.
+  테스트는 next_attempt_at을 과거로 옮겨서 대기 시간이 지난 상황을 만든다 (DubbingJobApiTest.passRetryDelay).
   오래 멈춘 작업(PENDING 5분, PROCESSING 5분)은 점검(@Scheduled republishStuckJobs)이 메시지를 브로커로 바로 다시 보낸다 (마지막 안전망).
   로컬 브로커: `docker compose --profile mq up -d rabbitmq` (5672, 관리 화면 15672). 큐의 인자를 바꾸면 브로커의 기존 큐를 먼저 지운다.
   속도는 배율(speed 0.5~2.0, Typecast audio_tempo),

@@ -85,6 +85,16 @@ class DubbingJob(
         protected set
 
     /**
+     * 다음 시도를 시작할 수 있는 가장 이른 시각. 다시 시도하려고 기다리는 동안에만 값이 있다.
+     *
+     * 다시 시도하려고 기다리는 작업의 상태는 새 작업과 같은 PENDING이다.
+     * 이 값이 없으면 같은 작업의 메시지가 한 번 더 왔을 때(중복) 대기 시간을 건너뛰고 바로 다시 시도한다.
+     */
+    @Column
+    var nextAttemptAt: LocalDateTime? = null
+        protected set
+
+    /**
      * Worker가 처리를 시작한다.
      * 서버가 처리 도중 멈춰서 PROCESSING에 남은 작업을 다시 가져온 경우도 여기로 온다.
      */
@@ -95,6 +105,7 @@ class DubbingJob(
         status = DubbingJobStatus.PROCESSING
         attempts += 1
         startedAt = now
+        nextAttemptAt = null
     }
 
     /** 결과 파일 업로드까지 끝났다. */
@@ -106,11 +117,21 @@ class DubbingJob(
         completedAt = now
     }
 
-    /** 일시적인 오류가 났다. 대기 상태로 되돌려 다음 차례에 다시 시도한다. */
-    fun retryLater(reason: String) {
+    /**
+     * 일시적인 오류가 났다. 대기 상태로 되돌려 nextAttemptAt 뒤에 다시 시도한다.
+     *
+     * @param nextAttemptAt 다음 시도를 시작할 수 있는 가장 이른 시각
+     */
+    fun retryLater(reason: String, nextAttemptAt: LocalDateTime) {
         check(status == DubbingJobStatus.PROCESSING) { "재시도할 수 없는 상태입니다: $status" }
         status = DubbingJobStatus.PENDING
         failureReason = reason.take(MAX_REASON_LENGTH)
+        this.nextAttemptAt = nextAttemptAt
+    }
+
+    /** 다시 시도하려고 기다리는 중이고, 아직 다음 시도 시각이 되지 않았는지. */
+    fun isWaitingForRetry(now: LocalDateTime = LocalDateTime.now()): Boolean {
+        return status == DubbingJobStatus.PENDING && nextAttemptAt?.isAfter(now) == true
     }
 
     /** 다시 시도해도 소용없는 실패다. */
@@ -121,6 +142,7 @@ class DubbingJob(
         status = DubbingJobStatus.FAILED
         failureReason = reason.take(MAX_REASON_LENGTH)
         completedAt = now
+        nextAttemptAt = null
     }
 
     fun hasAttemptsLeft(maxAttempts: Int): Boolean = attempts < maxAttempts

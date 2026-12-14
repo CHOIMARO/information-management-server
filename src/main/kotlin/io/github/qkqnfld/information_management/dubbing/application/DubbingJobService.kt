@@ -18,6 +18,7 @@ import org.springframework.data.domain.Pageable
 import org.springframework.data.repository.findByIdOrNull
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
+import java.time.Duration
 import java.time.LocalDateTime
 
 /**
@@ -35,6 +36,8 @@ class DubbingJobService(
     @Value("\${dubbing.worker.max-attempts:3}") private val maxAttempts: Int,
     @Value("\${dubbing.worker.stale-after-minutes:5}") private val staleAfterMinutes: Long,
     @Value("\${dubbing.worker.pending-idle-seconds:300}") private val pendingIdleSeconds: Long,
+    // 대기 큐의 TTL과 같은 값이다 (DubbingQueueConfig). 다시 시도하기 전에 기다리는 시간이다.
+    @Value("\${dubbing.queue.retry-delay-ms:10000}") private val retryDelayMs: Long,
 ) {
 
     private val log = LoggerFactory.getLogger(DubbingJobService::class.java)
@@ -129,8 +132,15 @@ class DubbingJobService(
      * - 브로커가 다시 전달한 메시지다 (redelivered). 그 메시지를 먼저 받은 서버가 확인 응답 없이 끊겼다는 뜻이다.
      *   드물게 먼저 받은 서버가 아직 살아 있을 수 있다. 그때는 같은 작업을 두 번 합성한다 (at-least-once).
      *
+     * 다시 시도하려고 기다리는 작업은 다음 시도 시각(nextAttemptAt)이 지난 뒤에만 가져온다.
+     * 그 시각 전에 온 메시지는 같은 작업의 중복 메시지다. 예: 발행 확인이 시간 초과되어 한 번 더 나간 메시지.
+     * 그 메시지로 작업을 시작하면 대기 시간을 건너뛴다. 재시도 횟수를 순식간에 다 쓴다.
+     * 그 메시지는 버리지 않고 대기 큐로 돌려보낸다. 서버끼리 시계가 조금 다르면,
+     * 대기 시간을 다 기다린 메시지가 이 서버에서는 조금 이르게 보일 수 있다. 그 메시지를 버리면 작업이 멈춘다.
+     *
      * @param redelivered 브로커가 다시 전달한 메시지인지
-     * @return 가져온 작업의 사본. 작업이 없거나 이미 다른 쪽이 가져갔으면 null (그 메시지는 버려도 된다)
+     * @return 가져온 작업의 사본. 이 메시지로 시작할 작업이 없으면 null (그 메시지는 끝내도 된다).
+     *   작업이 없는 경우, 이미 다른 쪽이 가져간 경우, 아직 다음 시도 시각이 아닌 경우다
      */
     @Transactional
     fun claim(jobId: Long, redelivered: Boolean, now: LocalDateTime = LocalDateTime.now()): DubbingTask? {
@@ -139,6 +149,12 @@ class DubbingJobService(
         } else {
             dubbingJobRepository.findClaimableByIdForUpdate(jobId, staleBefore = now.minusMinutes(staleAfterMinutes))
         } ?: return null
+        if (job.isWaitingForRetry(now)) {
+            // 이 메시지는 끝낸다. 대신 대기 큐로 갈 메시지를 넣는다. 대기 시간이 지나면 다시 온다.
+            outbox.add(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId.toString())
+            log.info("아직 다음 시도 시각이 아님. 메시지를 대기 큐로 돌려보냄: jobId={}, nextAttemptAt={}", jobId, job.nextAttemptAt)
+            return null
+        }
         if (job.status == DubbingJobStatus.PROCESSING) {
             log.warn("처리 도중 끊긴 작업을 이어받음: jobId={}, attempts={}", jobId, job.attempts)
         }
@@ -183,14 +199,17 @@ class DubbingJobService(
      * 상태 변경과 메시지를 같은 트랜잭션으로 저장한다. 그래서 "PENDING으로 되돌렸는데 메시지가 없는" 경우가 생기지 않는다.
      * 대기 시간이 지나면 브로커가 그 메시지를 작업 큐로 옮기고, 리스너가 다시 시도한다.
      * 시도 횟수는 메시지가 아니라 DB(attempts)가 센다. 그래서 FAILED가 된 작업에는 메시지를 넣지 않는다.
+     *
+     * 다음 시도 시각도 DB에 기록한다 (nextAttemptAt). 대기 큐는 "이 메시지"를 늦게 전달할 뿐이다.
+     * 같은 작업의 다른 메시지(중복)는 막지 못한다. 그 메시지는 claim이 이 시각을 보고 막는다.
      */
     @Transactional
-    fun recordFailure(jobId: Long, reason: String, retryable: Boolean) {
+    fun recordFailure(jobId: Long, reason: String, retryable: Boolean, now: LocalDateTime = LocalDateTime.now()) {
         val job = dubbingJobRepository.findByIdOrNull(jobId)
         if (job == null || job.status != DubbingJobStatus.PROCESSING) return
         if (retryable && job.hasAttemptsLeft(maxAttempts)) {
-            job.retryLater(reason)
-            // 얼마나 기다릴지는 메시지가 아니라 대기 큐의 설정(TTL)이 정한다 (DubbingQueueConfig)
+            job.retryLater(reason, nextAttemptAt = now.plus(Duration.ofMillis(retryDelayMs)))
+            // 메시지를 늦게 전달하는 일은 대기 큐의 설정(TTL)이 한다 (DubbingQueueConfig)
             outbox.add(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId.toString())
         } else {
             job.fail(reason)

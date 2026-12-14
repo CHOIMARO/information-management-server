@@ -176,7 +176,10 @@ class DubbingJobApiTest {
         whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
         val jobId = createJobId("""{"text":"세 번 실패","presetVoice":"SEOHYEON"}""")
 
-        repeat(3) { worker.onJobMessage(jobId.toString(), false) }
+        repeat(3) {
+            worker.onJobMessage(jobId.toString(), false)
+            passRetryDelay(jobId)
+        }
 
         // 1번째와 2번째 실패 뒤에만 메시지를 넣는다. 3번째 실패는 FAILED로 끝난다.
         assertEquals(2, outboxCount(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId))
@@ -194,6 +197,58 @@ class DubbingJobApiTest {
         assertEquals(0, outboxCount(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId))
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("FAILED"))
+    }
+
+    // ==================== 재시도 대기 중에 온 중복 메시지 ====================
+    // 다시 시도하려고 기다리는 작업의 상태는 새 작업과 같은 PENDING이다.
+    // 그래서 작업에 "다음 시도 시각"을 기록하고, 그 시각 전에 온 메시지로는 작업을 시작하지 않는다.
+
+    @Test
+    fun `다음 시도 시각 전에 온 메시지는 작업을 시작하지 않고 대기 큐로 돌려보낸다`() {
+        whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
+        val jobId = createJobId("""{"text":"대기 중에 온 중복","presetVoice":"SEOHYEON"}""")
+        worker.onJobMessage(jobId.toString(), false)
+
+        // 같은 작업의 메시지가 대기 시간 전에 두 번 더 온다 (중복)
+        worker.onJobMessage(jobId.toString(), false)
+        worker.onJobMessage(jobId.toString(), false)
+
+        // 시도는 처음 한 번뿐이다. 재시도 횟수를 쓰지 않았다.
+        verify(ttsClient, times(1)).synthesize(any(), any(), any())
+        assertEquals(1, attemptsOf(jobId))
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("PENDING"))
+        // 실패가 넣은 메시지 1개 + 돌려보낸 메시지 2개
+        assertEquals(3, outboxCount(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId))
+    }
+
+    @Test
+    fun `다음 시도 시각이 지난 뒤에 온 메시지는 작업을 다시 시도한다`() {
+        whenever(ttsClient.synthesize(any(), any(), any()))
+            .thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
+            .thenReturn(byteArrayOf(1, 2, 3))
+        val jobId = createJobId("""{"text":"기다린 뒤 재시도","presetVoice":"SEOHYEON"}""")
+        worker.onJobMessage(jobId.toString(), false)
+
+        passRetryDelay(jobId)
+        worker.onJobMessage(jobId.toString(), false)
+
+        assertEquals(2, attemptsOf(jobId))
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("COMPLETED"))
+    }
+
+    @Test
+    fun `브로커가 다시 전달한 메시지도 다음 시도 시각 전에는 작업을 시작하지 않는다`() {
+        whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
+        val jobId = createJobId("""{"text":"대기 중에 다시 전달","presetVoice":"SEOHYEON"}""")
+        worker.onJobMessage(jobId.toString(), false)
+
+        // 실패를 기록한 뒤 확인 응답을 보내기 전에 서버가 멈추면, 브로커가 같은 메시지를 다시 전달한다
+        worker.onJobMessage(jobId.toString(), true)
+
+        verify(ttsClient, times(1)).synthesize(any(), any(), any())
+        assertEquals(1, attemptsOf(jobId))
     }
 
     // ==================== 서버가 처리 도중 멈춘 경우 (다시 전달된 메시지) ====================
@@ -376,7 +431,9 @@ class DubbingJobApiTest {
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("PENDING"))
 
+        passRetryDelay(jobId)
         worker.onJobMessage(jobId.toString(), false)
+        passRetryDelay(jobId)
         worker.onJobMessage(jobId.toString(), false)
 
         verify(ttsClient, times(3)).synthesize(any(), any(), any())
@@ -469,6 +526,18 @@ class DubbingJobApiTest {
     private fun createJobId(json: String, withToken: String = token): Long {
         val body = createJob(json, withToken).andExpect(status().isAccepted).andReturn().response.contentAsString
         return Regex("\"id\":(\\d+)").find(body)!!.groupValues[1].toLong()
+    }
+
+    /**
+     * 재시도 대기 시간이 지난 상황을 만든다. 다음 시도 시각을 과거로 옮긴다.
+     * 진짜 흐름에서는 대기 큐가 그 시간만큼 메시지를 붙잡았다가 전달한다.
+     */
+    private fun passRetryDelay(jobId: Long) {
+        jdbcTemplate.update("update dubbing_jobs set next_attempt_at = next_attempt_at - interval '1 minute' where id = ?", jobId)
+    }
+
+    private fun attemptsOf(jobId: Long): Int {
+        return jdbcTemplate.queryForObject("select attempts from dubbing_jobs where id = ?", Int::class.java, jobId)!!
     }
 
     /** 보낼 편지함에서 이 작업의 메시지 수를 센다. destination은 메시지가 갈 큐의 이름이다. */

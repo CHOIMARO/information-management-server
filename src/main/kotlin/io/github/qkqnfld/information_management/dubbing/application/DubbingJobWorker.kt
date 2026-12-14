@@ -108,8 +108,9 @@ class DubbingJobWorker(
         try {
             val task = dubbingJobService.claim(jobId, redelivered = redelivered == true)
             if (task == null) {
-                // 같은 메시지가 두 번 왔거나, 다른 서버가 처리하는 중이거나, 작업이 삭제된 경우다
-                log.info("처리할 수 없거나 이미 처리한 작업의 메시지를 버림: jobId={}", jobId)
+                // 같은 메시지가 두 번 왔거나, 다른 서버가 처리하는 중이거나, 작업이 삭제된 경우다.
+                // 아직 다음 시도 시각이 아닌 경우도 여기로 온다. 그때는 claim이 메시지를 대기 큐로 돌려보냈다.
+                log.info("이 메시지로 시작할 작업이 없음: jobId={}", jobId)
                 return
             }
             process(task)

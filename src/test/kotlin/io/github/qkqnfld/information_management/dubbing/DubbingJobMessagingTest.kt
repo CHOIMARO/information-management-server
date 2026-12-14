@@ -40,11 +40,13 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.testcontainers.rabbitmq.RabbitMQContainer
 import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * 더빙 작업 메시지 흐름 통합 테스트 (메시지 큐 실습).
@@ -134,6 +136,27 @@ class DubbingJobMessagingTest {
         awaitCompleted(jobId)
         verify(ttsClient, times(2)).synthesize(any(), any(), any())
         assertEquals(2, dubbingJobRepository.findByIdOrNull(jobId)?.attempts)
+    }
+
+    @Test
+    fun `같은 작업의 메시지가 한 번 더 와도 재시도 대기 시간을 지킨다`() {
+        // 합성을 시작한 시각을 기록한다. 리스너는 다른 스레드에서 돈다.
+        val startedAt = CopyOnWriteArrayList<Long>()
+        whenever(ttsClient.synthesize(any(), any(), any())).thenAnswer {
+            startedAt += System.nanoTime()
+            if (startedAt.size == 1) throw TtsException(TtsErrorType.TEMPORARY, "429")
+            byteArrayOf(1, 2, 3)
+        }
+
+        val jobId = createJobId("""{"text":"중복과 재시도","presetVoice":"SEOHYEON"}""")
+        // 같은 작업의 메시지를 한 번 더 넣는다 (중복). 예: 발행 확인이 시간 초과되어 한 번 더 나간 메시지.
+        rabbitTemplate.convertAndSend(DubbingQueueConfig.DUBBING_JOB_QUEUE, jobId.toString())
+
+        awaitCompleted(jobId)
+        // 중복 메시지가 2번째 시도를 바로 시작시키지 못한다. 2번째 시도는 대기 시간이 지난 뒤에 시작한다.
+        assertEquals(2, startedAt.size)
+        val gapMs = Duration.ofNanos(startedAt[1] - startedAt[0]).toMillis()
+        assertTrue(gapMs >= RETRY_DELAY_MS, "대기 시간(${RETRY_DELAY_MS}ms)을 지키지 않았다: ${gapMs}ms")
     }
 
     @Test
