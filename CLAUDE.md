@@ -59,7 +59,8 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   그 시각 전에 온 메시지(중복)는 작업을 시작하지 않고 대기 큐로 돌려보낸다. 그래서 중복 메시지가 재시도 대기를 건너뛰지 못한다.
   테스트는 next_attempt_at을 과거로 옮겨서 대기 시간이 지난 상황을 만든다 (DubbingJobApiTest.passRetryDelay).
   오래 멈춘 작업(PENDING 5분, PROCESSING 5분)은 점검(@Scheduled republishStuckJobs)이 메시지를 브로커로 바로 다시 보낸다 (마지막 안전망).
-  로컬 브로커: `docker compose --profile mq up -d rabbitmq` (5672, 관리 화면 15672). 큐의 인자를 바꾸면 브로커의 기존 큐를 먼저 지운다.
+  로컬 브로커: `docker compose up -d rabbitmq` (5672, 관리 화면 15672). 큐의 인자를 바꾸면 브로커의 기존 큐를 먼저 지운다.
+  `docker compose up -d --build`는 브로커도 함께 띄운다. 앱 컨테이너는 서비스 이름으로 접속한다 (SPRING_RABBITMQ_HOST=rabbitmq).
   속도는 배율(speed 0.5~2.0, Typecast audio_tempo),
   글자 수는 200자. 더빙 시트 선택지(목소리·속도 버튼·글자 수)는 공개 API GET /dubbing-options가 준다.
   키는 환경변수(TYPECAST_API_KEY, AWS_S3_BUCKET),

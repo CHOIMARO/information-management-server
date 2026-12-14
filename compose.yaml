@@ -1,9 +1,9 @@
-# 실무형 로컬 스택: 앱 + PostgreSQL을 한 번에 띄운다.
-#   전체 실행:   docker compose up -d --build
-#   DB만 실행:   docker compose up -d db   (IntelliJ에서 앱을 직접 돌릴 때)
-#   중지:        docker compose down      (데이터는 volume에 남는다)
+# 실무형 로컬 스택: 앱 + PostgreSQL + RabbitMQ를 한 번에 띄운다.
+#   전체 실행:     docker compose up -d --build
+#   DB만 실행:     docker compose up -d db         (IntelliJ에서 앱을 직접 돌릴 때)
+#   브로커만 실행: docker compose up -d rabbitmq   (IntelliJ에서 앱을 직접 돌릴 때. 더빙 작업을 처리하는 데 필요하다)
+#   중지:          docker compose down             (DB 데이터는 volume에 남는다. 브로커의 큐와 메시지는 사라진다)
 #   데이터 초기화: docker compose down -v
-#   RabbitMQ 실행: docker compose --profile mq up -d rabbitmq   (메시지 큐 실습용. 위 명령으로는 뜨지 않는다)
 services:
   db:
     image: postgres:17
@@ -23,17 +23,16 @@ services:
       timeout: 3s
       retries: 10
 
-  # 메시지 큐 실습용 브로커 (study/rabbitmq 브랜치).
-  #   실행: docker compose --profile mq up -d rabbitmq
-  #   중지: docker compose --profile mq stop rabbitmq
+  # 메시지 브로커 (메시지 큐 실습, study/rabbitmq 브랜치). 더빙 작업의 id를 전달한다.
+  #   실행: docker compose up -d rabbitmq
+  #   중지: docker compose stop rabbitmq
   #   관리 화면: http://localhost:15672 (아래 계정으로 로그인)
   rabbitmq:
     # management 이미지는 관리 화면을 포함한다. 큐에 쌓인 메시지를 눈으로 확인할 수 있다.
     image: rabbitmq:4-management
     container_name: memo-rabbitmq
-    # profile을 붙인 서비스는 그 profile을 켠 명령에서만 뜬다.
-    # 그래서 'docker compose up -d --build'와 'docker compose up -d db'는 전과 같이 동작한다.
-    profiles: ["mq"]
+    # profile을 붙이지 않는다. 앱이 더빙 작업을 처리하려면 이 브로커가 필요하다.
+    # 그래서 'docker compose up -d --build'가 이 브로커도 함께 띄운다. 'docker compose up -d db'는 DB만 띄운다.
     ports:
       # 앱이 접속하는 포트 (AMQP)
       - "5672:5672"
@@ -59,6 +58,9 @@ services:
     environment:
       # 컨테이너 안에서 db는 localhost가 아니라 서비스 이름(db)으로 접근한다 (compose 내부 DNS)
       SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/memodb
+      # 브로커도 서비스 이름(rabbitmq)으로 접근한다. 이 값이 없으면 앱은 localhost(앱 컨테이너 자신)로 접속을 시도한다.
+      # 포트와 계정은 application.properties의 기본값을 쓴다. 그 값은 위 rabbitmq 서비스의 값과 같다.
+      SPRING_RABBITMQ_HOST: rabbitmq
       TZ: Asia/Seoul
       # JWT 서명 키: 필수. 없으면 앱이 시작하지 않는다. 예: JWT_SECRET=$(openssl rand -base64 48) docker compose up -d
       # ':?'(없으면 오류) 대신 빈 값을 넘긴다. ':?'는 'docker compose up -d db'까지 막기 때문이다.
@@ -82,6 +84,10 @@ services:
     depends_on:
       db:
         # DB가 "떠 있음"이 아니라 "접속 가능함"(healthcheck 통과)일 때까지 앱 시작을 미룬다
+        condition: service_healthy
+      rabbitmq:
+        # 브로커가 접속을 받을 수 있을 때까지 앱 시작을 미룬다.
+        # 브로커 없이도 앱은 시작한다. 하지만 브로커가 뜰 때까지 리스너와 전달자가 접속에 실패한다.
         condition: service_healthy
 
 volumes:

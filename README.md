@@ -90,7 +90,7 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 2. RabbitMQ 컨테이너를 띄운다. 더빙 작업을 처리하는 데 필요하다.
 
    ```bash
-   docker compose --profile mq up -d rabbitmq
+   docker compose up -d rabbitmq
    ```
 
 3. 서버를 실행한다. `JWT_SECRET`은 필수다.
@@ -119,10 +119,10 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
 ```
 
+- 이 명령은 DB, RabbitMQ, 앱을 함께 띄운다. 앱은 DB와 RabbitMQ가 접속을 받을 수 있을 때 시작한다.
 - 호스트 포트는 `APP_PORT`로 바꾼다. 예: `APP_PORT=8082`.
-- 주의: 이 명령은 RabbitMQ를 띄우지 않는다. 앱 컨테이너에 브로커 주소를 넘기는 설정도 없다. 그래서 이 방식에서는 더빙 작업이 `PENDING`으로 남는다.
-- 중지는 `docker compose down`이다. 데이터는 volume에 남는다.
-- 데이터까지 지우려면 `docker compose down -v`를 쓴다.
+- 중지는 `docker compose down`이다. DB 데이터는 volume에 남는다. RabbitMQ의 큐와 메시지는 사라진다.
+- DB 데이터까지 지우려면 `docker compose down -v`를 쓴다.
 
 ### 수동 테스트 도구
 
