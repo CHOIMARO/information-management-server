@@ -24,6 +24,10 @@ dependencies {
 	implementation("org.springframework.boot:spring-boot-starter-data-jpa")
 	implementation("org.springframework.boot:spring-boot-starter-validation")
 	implementation("org.springframework.boot:spring-boot-starter-security")
+	// Actuator: 서버의 상태를 HTTP로 보여 준다. 지금은 헬스 체크(/actuator/health)만 연다.
+	// 로드밸런서와 배포 스크립트가 이 주소로 "이 서버가 요청을 받을 수 있는가"를 확인한다.
+	// 지표를 기록하는 라이브러리(Micrometer)도 함께 들어온다.
+	implementation("org.springframework.boot:spring-boot-starter-actuator")
 	// DB 스키마 버전 관리 (마이그레이션은 src/main/resources/db/migration). H2 지원은 core에 내장.
 	// Boot 4는 기술별 자동구성이 분리되어 flyway-core만으로는 동작하지 않고 이 모듈이 필요하다
 	implementation("org.springframework.boot:spring-boot-flyway")

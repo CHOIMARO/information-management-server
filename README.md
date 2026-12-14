@@ -68,6 +68,7 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 | 인증 | JJWT 0.13 (JWT 발급·검증), SNS 공개키(JWKS) 서명 검증 |
 | 외부 연동 | Typecast TTS, AWS S3 (AWS SDK v2) |
 | API 문서 | springdoc-openapi 3.2 (Swagger UI) |
+| 상태 확인 | Spring Boot Actuator (헬스 체크) |
 | 테스트 | JUnit 6, Testcontainers(PostgreSQL, RabbitMQ), MockMvc, mockito-kotlin |
 | 빌드·배포 | Gradle 9.7, Docker, GitHub Actions, GHCR, AWS EC2·RDS·SSM |
 
@@ -162,6 +163,7 @@ JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
 ## API 개요
 
 - 공개 API는 `/auth/**`와 `GET /dubbing-options`뿐이다.
+- 헬스 체크(`/actuator/health`)도 로그인 없이 열려 있다. 앱이 쓰는 API가 아니다. 아래 "서버 상태 확인"을 본다.
 - 나머지 API는 `Authorization: Bearer <accessToken>` 헤더가 필요하다.
 - 요청·응답 형식의 기준은 [docs/openapi.json](docs/openapi.json)이다.
 - 동작 규칙(토큰 재발급, 상태 조회 간격, URL 만료)은 [docs/app-api-guide.md](docs/app-api-guide.md)에 있다.
@@ -223,6 +225,21 @@ JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
 ```
 
 - 남의 리소스에 접근하면 `403`이 아니라 `404`를 준다. 리소스의 존재를 숨기기 위해서다.
+
+### 서버 상태 확인 (공개, 앱은 쓰지 않는다)
+
+| 메서드 | 경로 | 보는 것 | 쓰는 곳 |
+|---|---|---|---|
+| GET | `/actuator/health/liveness` | 서버 프로세스가 살아 있는가 | 서버를 다시 시작할지 판단 |
+| GET | `/actuator/health/readiness` | 요청을 받을 수 있는가 (시작이 끝났고 종료 중이 아니다) | 로드밸런서, 배포 스크립트 |
+| GET | `/actuator/health` | DB, 브로커, 디스크까지 모두 | 감시와 경보 |
+
+- 응답은 `{"status": "UP"}` 또는 `{"status": "DOWN"}`(HTTP 503)이다. 어느 부품이 문제인지는 응답에 넣지 않는다.
+- 로컬에서 부품별 상태를 보려면 환경변수 `MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS=always`로 실행한다.
+- `/actuator/health`를 로드밸런서의 헬스 체크로 쓰지 않는다. 브로커가 내려가면 이 주소는 `DOWN`이 된다.
+  그때도 서버는 요청을 받는다 (더빙 요청의 메시지는 보낼 편지함에 남는다).
+- readiness에는 DB와 브로커를 넣지 않았다. 모든 서버가 함께 쓰는 시스템이 잠깐 느려지면 모든 서버가 동시에 빠지기 때문이다.
+- Actuator의 다른 기능(env, metrics 등)은 HTTP로 열지 않는다.
 
 ## 아키텍처
 

@@ -40,6 +40,9 @@ class SecurityConfig(
                     .requestMatchers("/auth/**").permitAll()
                     // 더빙 시트의 목소리·속도 목록. 로그인 전에도 시트를 열 수 있어야 한다 (PRD D68)
                     .requestMatchers(HttpMethod.GET, "/dubbing-options").permitAll()
+                    // 헬스 체크. 로드밸런서와 배포 스크립트는 토큰이 없다. 응답에는 상태(UP, DOWN)만 있다.
+                    // Actuator의 다른 기능은 여기에 넣지 않는다 (HTTP로 열지도 않는다: management.endpoints.web.exposure.include)
+                    .requestMatchers(HttpMethod.GET, "/actuator/health", "/actuator/health/**").permitAll()
                     // (개발용) API 테스트 페이지. 로그인 전에도 열려야 하므로 GET만 허용한다
                     .requestMatchers(HttpMethod.GET, "/test.html").permitAll()
                     // (개발용) API 문서. 운영에서는 springdoc을 꺼서 이 경로들이 404가 된다

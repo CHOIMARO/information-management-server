@@ -25,7 +25,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 - 인증: JWT access 토큰 1시간(무상태) + refresh 토큰 30일(DB에 SHA-256 해시로 저장, RefreshToken 엔티티). 설정은 `common/security/`.
   재발급 = POST /auth/refresh: refresh 토큰 교체(rotation). 새 refresh를 주고 만료를 다시 30일로 잡는다.
   같은 로그인의 토큰은 familyId로 묶고, 교체된 토큰은 1분(jwt.refresh-reuse-grace-seconds)만 다시 받는다.
-  그 뒤 재사용되면 묶음 전체 삭제 + 401 (noRollbackFor로 삭제를 커밋). 로그아웃 = 묶음 삭제. permitAll: /auth/**, GET /dubbing-options.
+  그 뒤 재사용되면 묶음 전체 삭제 + 401 (noRollbackFor로 삭제를 커밋). 로그아웃 = 묶음 삭제. permitAll: /auth/**, GET /dubbing-options, GET /actuator/health/**(헬스 체크, 아래).
   나머지는 `Authorization: Bearer <access>` 필수. JwtAuthenticationFilter는 토큰의 회원이 아직 있는지도
   확인한다(ActiveMemberChecker, 탈퇴 직후 남은 access 토큰 거절).
   만료 refresh는 매일 04시 @Scheduled 배치(RefreshTokenCleanupScheduler)가 정리한다.
@@ -43,6 +43,11 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   withdrawal_tasks에 후처리(카카오 연결 끊기, Apple 토큰 취소, 도메인별 데이터 정리)를 등록하면
   WithdrawalTaskWorker(@Scheduled, DB 큐, 지수 백오프 재시도)가 처리한다. 다른 도메인은
   member의 WithdrawnMemberDataCleaner를 구현해 자기 데이터를 지운다 (DubbingDataCleaner, MemoDataCleaner).
+- 서버 상태 확인(Actuator): HTTP로 여는 기능은 health 하나다 (permitAll, 응답은 상태만: show-details=never).
+  `/actuator/health/liveness`(프로세스가 살아 있는가), `/actuator/health/readiness`(요청을 받을 수 있는가. 로드밸런서·배포용),
+  `/actuator/health`(DB·브로커·디스크까지. 감시용). 브로커가 내려가면 `/actuator/health`는 503이다. 그래서 로드밸런서에 쓰지 않는다.
+  readiness에는 DB·브로커를 넣지 않는다 (모든 서버가 함께 쓰는 시스템 때문에 모든 서버가 동시에 빠지는 것을 막는다).
+  Actuator 기능을 더 열 때는 누가 볼 수 있는지 먼저 정한다. 검증은 `ActuatorHealthTest`.
 - 메모/태그는 소유자(Memo.memberId, id 참조) 기반: 모든 조회/수정/삭제는 로그인 회원 범위로 한정되고,
   남의 메모 접근은 404로 존재를 숨긴다 (소유권 검사는 findByIdAndMemberId 쿼리에 포함).
   통합 테스트는 @BeforeEach에서 TestMembers(src/test …/support)로 회원을 만들고 토큰을 얻는다. 테스트용 application.properties는
