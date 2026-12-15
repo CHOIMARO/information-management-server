@@ -109,10 +109,13 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   밀린 일의 지표는 두 프로그램이 모두 낸다. worker가 내려가도 api가 센 값으로 BacklogStalled가 울린다.
   경보 규칙은 `monitoring/prometheus/alerts.yml`: ServerDown(지표를 1분 넘게 읽지 못함), BacklogStalled(기다린 시간 10분 초과가 1분 이어짐. 모든 큐),
   BacklogUnknown(값이 2분 넘게 NaN), LockedJobNotRunning(더빙 점검의 잠금을 5분 동안 아무도 잡지 못한 상태가 2분 이어짐.
-  하루에 한 번 도는 작업에는 이 규칙이 없다). 알림은 보내지 않는다 (Alertmanager 없음). 규칙을 고치면 규칙 테스트를 돌린다:
+  하루에 한 번 도는 작업에는 이 규칙이 없다), DubbingJobsFailing(최근 5분 동안 FAILED가 된 더빙 작업이 있음. reason 라벨이 끝난 이유다.
+  사용자가 목소리를 지운 경우는 뺀다. for가 없어서 한 건이라도 있으면 5분 동안 울리고 스스로 꺼진다.
+  밀린 일의 지표는 FAILED를 세지 않으므로, 기한을 넘겨 FAILED가 되는 작업은 이 규칙으로만 보인다).
+  알림은 보내지 않는다 (Alertmanager 없음). 규칙을 고치면 규칙 테스트를 돌린다:
   `docker run --rm -v "$PWD/monitoring/prometheus:/etc/prometheus:ro" --entrypoint promtool prom/prometheus:v3 test rules /etc/prometheus/alerts.test.yml`
-  경보 규칙은 지표의 Prometheus 이름(backlog_size, backlog_oldest_age_seconds, shedlock_lock_acquired_total)과
-  라벨(queue, lock_name)에 기댄다. 그 이름은 `ActuatorTest`가 고정한다.
+  경보 규칙은 지표의 Prometheus 이름(backlog_size, backlog_oldest_age_seconds, shedlock_lock_acquired_total, dubbing_jobs_failed_total)과
+  라벨(queue, lock_name, reason)에 기댄다. 그 이름은 `ActuatorTest`가 고정한다.
   Grafana(13.4)는 로그인을 꺼서 보기만 한다. 데이터 소스와 대시보드는 `monitoring/grafana/`의 파일이 기준이다 (30초마다 다시 읽는다).
   NaN은 Grafana에서 빈 값으로 온다. 대시보드는 그것을 "모름"으로 표시한다.
 - 메모/태그는 소유자(Memo.memberId, id 참조) 기반: 모든 조회/수정/삭제는 로그인 회원 범위로 한정되고,
@@ -132,8 +135,16 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   다시 시도하려고 기다리는 작업에는 다음 시도 시각(DubbingJob.nextAttemptAt)을 기록한다. 그 작업의 상태는 새 작업과 같은 PENDING이다.
   그 시각 전에 온 메시지(중복)는 작업을 시작하지 않고 대기 큐로 돌려보낸다. 그래서 중복 메시지가 재시도 대기를 건너뛰지 못한다.
   테스트는 next_attempt_at을 과거로 옮겨서 대기 시간이 지난 상황을 만든다 (DubbingJobApiTest.passRetryDelay).
-  오래 멈춘 작업(PENDING 5분, PROCESSING 5분)은 점검(DubbingJobWorker.republishStuckJobs)이 메시지를 브로커로 바로 다시 보낸다 (마지막 안전망).
-  점검은 30초마다 DubbingStuckJobScheduler(@Scheduled)가 시작한다.
+  멈춘 작업은 점검(DubbingJobWorker.checkStuckJobs)이 찾는다 (마지막 안전망). 점검은 30초마다 DubbingStuckJobScheduler(@Scheduled)가 시작한다.
+  PENDING인 채 20초(dubbing.worker.pending-idle-seconds)가 지난 작업은 메시지를 브로커로 바로 다시 보낸다.
+  이 기준은 짧게 잡는다 (큐에서 기다리는 작업에 한 번 더 보낸 메시지는 받는 쪽이 버린다. 앱은 60초 동안 상태를 묻는다).
+  작업에는 기한이 있다 (dubbing.worker.deadline-seconds, 2분. 접수 시각부터 잰다). 기한이 지난 작업은 새 시도를 시작하지 않고 FAILED로 끝낸다.
+  기한은 메시지를 받은 쪽(claim), 실패를 기록하는 쪽(recordFailure. 다음 시도 시각이 기한 뒤이면 바로 끝낸다), 점검(failExpiredJobs)이 확인한다.
+  이미 시작한 시도는 끊지 않는다. PROCESSING의 기준(stale-after-minutes, 5분)은 시도 한 번의 최대 시간보다 길어야 한다 (짧으면 두 번 합성한다).
+  그 기준이 기한보다 길어서, PROCESSING에 오래 남은 작업은 이어받지 않고 점검이 FAILED로 끝낸다 (서버가 죽은 경우는 브로커가 곧바로 다시 전달한다).
+  작업을 FAILED로 끝내는 곳은 DubbingJobService의 fail 하나다. 끝난 이유를 지표로 센다 (dubbing.jobs.failed, reason 태그: deadline, attempts, error, voice-deleted).
+  reason 값을 추가하면 DubbingJobService.FAILURE_REASONS에도 추가한다 (지표를 시작할 때 0으로 만들어 둔다).
+  테스트는 created_at을 과거로 옮겨서 시간이 지난 상황을 만든다 (DubbingJobApiTest.passTimeSinceCreated).
   로컬 브로커: `docker compose up -d rabbitmq` (5672, 관리 화면 15672). 큐의 인자를 바꾸면 브로커의 기존 큐를 먼저 지운다.
   `docker compose up -d --build`는 브로커도 함께 띄운다. 서버 컨테이너(api, worker)는 서비스 이름으로 접속한다 (SPRING_RABBITMQ_HOST=rabbitmq).
   속도는 배율(speed 0.5~2.0, Typecast audio_tempo),
@@ -190,7 +201,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 - 새 파일의 자리: 컨트롤러·DTO·웹 설정 → `:api`. `@RabbitListener`·`@Scheduled`로 일을 시작하는 클래스 → `:worker`. 그 밖 → `:core`.
   일의 내용(트랜잭션, 상태 변경)은 `:core`의 Service에 둔다. `:api`와 `:worker`는 그 Service를 부른다.
   `~Scheduler`(`:worker`)는 "언제 시작하는가"만 안다. `@Scheduled` 메서드는 일의 내용을 부르기만 한다 (`@Transactional`을 달지 않는다).
-  테스트는 `~Scheduler`가 아니라 일의 내용을 직접 부른다 (예: `AuthService.deleteExpiredRefreshTokens()`, `Outbox.deleteOldPublished()`, `DubbingJobWorker.republishStuckJobs()`).
+  테스트는 `~Scheduler`가 아니라 일의 내용을 직접 부른다 (예: `AuthService.deleteExpiredRefreshTokens()`, `Outbox.deleteOldPublished()`, `DubbingJobWorker.checkStuckJobs()`).
   BacklogMetrics는 `@Scheduled`가 있지만 `:core`에 있다. 모든 프로그램이 밀린 일을 센다 (worker-server가 멈춰도 api-server가 센 값이 남는다).
   그래서 api-server의 주기 작업은 그것 하나다. `:core`에 다른 주기 작업을 두지 않는다 (ApiServerTest가 막는다).
 - 라이브러리 모듈(`:core`, `:api`, `:worker`)에는 main 클래스를 두지 않는다. `@SpringBootTest`가 main 클래스를 둘 찾으면 테스트가 실패한다.

@@ -188,10 +188,10 @@ class DubbingJobMessagingTest {
         val job = dubbingJobRepository.save(
             DubbingJob(memberId = testMembers.newMemberId(), text = "메시지 없이 남은 작업", presetVoice = PresetVoice.SEOHYEON),
         )
-        // 접수한 지 6분이 지난 상황을 만든다 (기준은 5분)
-        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '6 minutes' where id = ?", job.id)
+        // 접수한 지 30초가 지난 상황을 만든다 (기준은 20초, 작업의 기한은 2분)
+        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '30 seconds' where id = ?", job.id)
 
-        worker.republishStuckJobs()
+        worker.checkStuckJobs()
 
         awaitCompleted(job.id)
     }

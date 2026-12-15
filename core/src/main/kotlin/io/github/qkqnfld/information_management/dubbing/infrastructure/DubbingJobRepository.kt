@@ -22,9 +22,12 @@ interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
 
     /**
      * 점검용. 메시지가 빠져서 오래 멈춘 작업의 id를 오래된 것부터 찾는다 (메시지 큐 실습 4단계).
-     * 대상:
+     * 대상은 아직 기한이 지나지 않은 작업 가운데 다음 둘이다.
      * - PENDING인 채로 오래 아무 일도 없던 작업. 마지막 활동은 마지막 시도를 시작한 시각이다 (시도한 적이 없으면 접수 시각).
      * - 처리 도중 서버가 멈춰 PROCESSING에 오래 남은 작업.
+     *
+     * 기한이 지난 작업은 찾지 않는다. 그 작업은 새 시도를 시작하지 않으므로 메시지를 다시 보낼 이유가 없다.
+     * 그 작업은 점검이 FAILED로 끝낸다 (findExpiredForUpdate).
      *
      * 행을 잠그지 않는다. 여기서는 작업을 가져가지 않고 id만 읽는다.
      * 작업을 가져갈 때의 잠금은 메시지를 받은 쪽이 건다 (findClaimableByIdForUpdate).
@@ -32,8 +35,9 @@ interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
     @Query(
         value = """
             select id from dubbing_jobs
-            where (status = 'PENDING' and coalesce(started_at, created_at) <= :pendingIdleBefore)
-               or (status = 'PROCESSING' and started_at < :staleBefore)
+            where created_at > :expiredBefore
+              and ((status = 'PENDING' and coalesce(started_at, created_at) <= :pendingIdleBefore)
+                or (status = 'PROCESSING' and started_at < :staleBefore))
             order by id
             limit :limit
         """,
@@ -42,8 +46,36 @@ interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
     fun findStuckJobIds(
         @Param("pendingIdleBefore") pendingIdleBefore: LocalDateTime,
         @Param("staleBefore") staleBefore: LocalDateTime,
+        @Param("expiredBefore") expiredBefore: LocalDateTime,
         @Param("limit") limit: Int,
     ): List<Long>
+
+    /**
+     * 점검용. 기한이 지났고 지금 아무도 처리하지 않는 작업을 오래된 것부터 찾고 그 행을 잠근다.
+     * 대상은 접수한 지 기한이 넘은 작업 가운데 다음 둘이다.
+     * - PENDING인 작업. 시작한 시도가 없다.
+     * - 처리 도중 서버가 멈춰 PROCESSING에 오래 남은 작업.
+     * 방금 PROCESSING이 된 작업은 대상이 아니다. 그 시도는 진행 중일 수 있다.
+     *
+     * for update skip locked: 다른 트랜잭션이 잠근 행은 기다리지 않고 건너뛴다.
+     * 그 행은 메시지를 받은 쪽이 지금 가져가는 중이다. 그쪽이 기한을 직접 확인한다 (DubbingJobService.claim).
+     */
+    @Query(
+        value = """
+            select * from dubbing_jobs
+            where created_at <= :expiredBefore
+              and (status = 'PENDING' or (status = 'PROCESSING' and started_at < :staleBefore))
+            order by id
+            limit :limit
+            for update skip locked
+        """,
+        nativeQuery = true,
+    )
+    fun findExpiredForUpdate(
+        @Param("expiredBefore") expiredBefore: LocalDateTime,
+        @Param("staleBefore") staleBefore: LocalDateTime,
+        @Param("limit") limit: Int,
+    ): List<DubbingJob>
 
     /**
      * 메시지로 받은 작업 id로 지금 가져갈 수 있는 작업을 찾고 그 행을 잠근다.

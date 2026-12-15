@@ -110,7 +110,7 @@ class ActuatorTest {
         val expected = listOf(
             "WithdrawalTaskWorker.processNext",
             "OutboxRelayScheduler.relayPending",
-            "DubbingStuckJobScheduler.republishStuckJobs",
+            "DubbingStuckJobScheduler.checkStuckJobs",
             "RefreshTokenCleanupScheduler.deleteExpiredTokens",
             "OutboxCleanupScheduler.deleteOldPublishedMessages",
             "BacklogMetrics.sample",
@@ -169,6 +169,15 @@ class ActuatorTest {
                     "$metric{lock_name=\"$lock\"} 줄이 없다",
                 )
             }
+        }
+
+        // FAILED로 끝난 더빙 작업의 수. 경보 규칙 DubbingJobsFailing이 dubbing_jobs_failed_total과 reason 라벨에 기댄다.
+        // 이 테스트는 작업을 실패시키지 않는다. 그래서 이 줄들은 지표를 미리 0으로 만들어 두었다는 뜻이기도 하다.
+        for (reason in listOf("deadline", "attempts", "error", "voice-deleted")) {
+            assertTrue(
+                lines.any { it.startsWith("dubbing_jobs_failed_total{") && it.contains("reason=\"$reason\"") },
+                "dubbing_jobs_failed_total{reason=\"$reason\"} 줄이 없다",
+            )
         }
 
         // 공개 포트에는 없다

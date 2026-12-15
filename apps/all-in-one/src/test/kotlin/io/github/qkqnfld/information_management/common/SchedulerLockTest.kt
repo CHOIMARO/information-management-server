@@ -123,7 +123,7 @@ class SchedulerLockTest {
             val runs = (1..threads).map {
                 pool.submit {
                     start.await()
-                    dubbingStuckJobScheduler.republishStuckJobs()
+                    dubbingStuckJobScheduler.checkStuckJobs()
                 }
             }
             start.countDown()
@@ -140,7 +140,7 @@ class SchedulerLockTest {
     fun `잠금 행에 이름과 남은 시간과 잠근 프로그램이 남는다`() {
         refreshTokenCleanupScheduler.deleteExpiredTokens()
         outboxCleanupScheduler.deleteOldPublishedMessages()
-        dubbingStuckJobScheduler.republishStuckJobs()
+        dubbingStuckJobScheduler.checkStuckJobs()
 
         val locks = jdbcTemplate.queryForList(
             """
@@ -166,7 +166,7 @@ class SchedulerLockTest {
         // @Scheduled 메서드를 추가하면 이 테스트가 실패한다. 그 작업의 종류를 정하고 여기에 추가한다.
         val expected = mapOf(
             // 한 번만 하면 되는 일
-            "DubbingStuckJobScheduler.republishStuckJobs" to "dubbing-stuck-job-check",
+            "DubbingStuckJobScheduler.checkStuckJobs" to "dubbing-stuck-job-check",
             "RefreshTokenCleanupScheduler.deleteExpiredTokens" to "refresh-token-cleanup",
             "OutboxCleanupScheduler.deleteOldPublishedMessages" to "outbox-cleanup",
             // 나눠서 하는 일: 프로그램을 늘리면 처리량이 늘어야 한다. 잠금을 걸면 한 프로그램만 일한다
@@ -211,7 +211,7 @@ class SchedulerLockTest {
         expiresAt = LocalDateTime.now().minusDays(1),
     )
 
-    /** 접수한 지 6분이 지났는데 아무도 처리하지 않은 작업을 만든다 (점검의 기준은 5분). */
+    /** 접수한 지 30초가 지났는데 아무도 처리하지 않은 작업을 만든다 (점검의 기준은 20초, 작업의 기한은 2분). */
     private fun insertStuckJob(): Long {
         dubbingJobRepository.deleteAll()
         return jdbcTemplate.queryForObject(
@@ -222,7 +222,7 @@ class SchedulerLockTest {
             """,
             Long::class.java,
             testMembers.newMemberId(),
-            Timestamp.valueOf(LocalDateTime.now().minusMinutes(6)),
+            Timestamp.valueOf(LocalDateTime.now().minusSeconds(30)),
         )!!
     }
 

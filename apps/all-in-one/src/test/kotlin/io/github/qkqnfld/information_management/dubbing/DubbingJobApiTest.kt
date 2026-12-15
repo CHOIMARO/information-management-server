@@ -12,6 +12,7 @@ import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsErrorT
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsException
 import io.github.qkqnfld.information_management.dubbing.infrastructure.TtsVoice
 import io.github.qkqnfld.information_management.support.TestMembers
+import io.micrometer.core.instrument.MeterRegistry
 import org.hamcrest.Matchers.endsWith
 import org.junit.jupiter.api.BeforeEach
 import org.mockito.kotlin.any
@@ -44,6 +45,7 @@ import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 /**
  * 더빙 작업 API 통합 테스트.
@@ -74,6 +76,9 @@ class DubbingJobApiTest {
 
     @Autowired
     private lateinit var jdbcTemplate: JdbcTemplate
+
+    @Autowired
+    private lateinit var meterRegistry: MeterRegistry
 
     @MockitoBean
     private lateinit var ttsClient: TtsClient
@@ -279,14 +284,15 @@ class DubbingJobApiTest {
             .andExpect(jsonPath("$.status").value("PROCESSING"))
     }
 
-    // ==================== 점검 (오래 멈춘 작업의 메시지 다시 보내기) ====================
+    // ==================== 점검 (멈춘 작업의 메시지 다시 보내기) ====================
     // 점검은 보낼 편지함을 거치지 않고 브로커로 바로 보낸다. 그래서 MessagePublisher를 불렀는지로 확인한다.
+    // 기준: PENDING인 채 20초가 지난 작업의 메시지를 다시 보낸다. 작업의 기한(2분)은 아래 "기한"에서 다룬다.
 
     @Test
     fun `점검은 방금 접수한 작업의 메시지를 다시 보내지 않는다`() {
         createJobId("""{"text":"방금 접수","presetVoice":"SEOHYEON"}""")
 
-        worker.republishStuckJobs()
+        worker.checkStuckJobs()
 
         verify(messagePublisher, never()).publish(any(), any())
     }
@@ -294,35 +300,40 @@ class DubbingJobApiTest {
     @Test
     fun `점검은 오래 멈춘 PENDING 작업의 메시지를 다시 보낸다`() {
         val jobId = createJobId("""{"text":"메시지가 사라진 작업","presetVoice":"SEOHYEON"}""")
-        // 접수한 지 6분이 지났는데 아무도 처리하지 않은 상황을 만든다 (기준은 5분)
-        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '6 minutes' where id = ?", jobId)
+        // 접수한 지 30초가 지났는데 아무도 처리하지 않은 상황을 만든다 (기준은 20초)
+        passTimeSinceCreated(jobId, "30 seconds")
 
-        worker.republishStuckJobs()
+        worker.checkStuckJobs()
 
         verify(messagePublisher).publish(DubbingQueueConfig.DUBBING_JOB_QUEUE, jobId.toString())
+        // 기한 안이다. 작업은 그대로 기다린다
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("PENDING"))
     }
 
     @Test
     fun `점검은 다시 시도하려고 기다리는 작업의 메시지를 다시 보내지 않는다`() {
         whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
         val jobId = createJobId("""{"text":"재시도 대기 중","presetVoice":"SEOHYEON"}""")
-        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - interval '6 minutes' where id = ?", jobId)
+        passTimeSinceCreated(jobId, "30 seconds")
         // 방금 한 번 실패했다. 대기 큐로 갈 메시지가 보낼 편지함에 있다.
         worker.onJobMessage(jobId.toString(), false)
 
-        worker.republishStuckJobs()
+        worker.checkStuckJobs()
 
         verify(messagePublisher, never()).publish(any(), any())
     }
 
     @Test
     fun `점검은 오래 멈춘 PROCESSING 작업의 메시지를 다시 보내고 받는 쪽이 이어받는다`() {
+        // 기한이 PROCESSING의 기준(5분)보다 긴 설정에서만 생기는 경우다.
+        // 기본값에서는 기한이 2분이라서 5분 동안 멈춘 작업은 이미 기한을 넘었다 (아래 "기한"의 테스트).
+        // 그래서 처리를 시작한 시각만 과거로 옮겨서 "기한 안인데 오래 멈춘" 상황을 만든다.
         val jobId = createJobId("""{"text":"처리 도중 멈춤","presetVoice":"SEOHYEON"}""")
         dubbingJobService.claim(jobId, redelivered = false)
-        // 처리를 시작한 지 6분이 지난 상황을 만든다 (기준은 5분)
         jdbcTemplate.update("update dubbing_jobs set started_at = started_at - interval '6 minutes' where id = ?", jobId)
 
-        worker.republishStuckJobs()
+        worker.checkStuckJobs()
         verify(messagePublisher).publish(DubbingQueueConfig.DUBBING_JOB_QUEUE, jobId.toString())
 
         // 점검이 보낸 메시지는 다시 전달된 메시지가 아니다. 그래도 오래 멈춘 작업이므로 이어받는다.
@@ -330,6 +341,118 @@ class DubbingJobApiTest {
         assertEquals(2, dubbingJobRepository.findByIdOrNull(jobId)?.attempts)
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("COMPLETED"))
+    }
+
+    // ==================== 기한 (접수한 뒤 2분이 지나면 새 시도를 시작하지 않는다) ====================
+
+    @Test
+    fun `기한이 지난 작업의 메시지를 받으면 합성하지 않고 FAILED로 끝낸다`() {
+        val jobId = createJobId("""{"text":"큐에서 오래 기다린 작업","presetVoice":"SEOHYEON"}""")
+        // 작업 프로그램이 내려가 있는 동안 메시지가 큐에서 3분을 기다린 상황을 만든다 (기한은 2분)
+        passTimeSinceCreated(jobId, "3 minutes")
+
+        worker.onJobMessage(jobId.toString(), false)
+
+        verify(ttsClient, never()).synthesize(any(), any(), any())
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("FAILED"))
+        assertEquals("기한이 지났습니다", failureReasonOf(jobId))
+    }
+
+    @Test
+    fun `점검은 기한이 지난 PENDING 작업을 FAILED로 끝내고 메시지를 다시 보내지 않는다`() {
+        val jobId = createJobId("""{"text":"메시지가 사라진 채 기한을 넘긴 작업","presetVoice":"SEOHYEON"}""")
+        passTimeSinceCreated(jobId, "3 minutes")
+
+        worker.checkStuckJobs()
+
+        verify(messagePublisher, never()).publish(any(), any())
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("FAILED"))
+    }
+
+    @Test
+    fun `FAILED로 끝난 작업은 그 뒤에 메시지가 와도 다시 시작하지 않는다`() {
+        val jobId = createJobId("""{"text":"끝난 작업","presetVoice":"SEOHYEON"}""")
+        passTimeSinceCreated(jobId, "3 minutes")
+        worker.checkStuckJobs()
+
+        // 큐에 남아 있던 메시지가 뒤늦게 온 상황이다
+        worker.onJobMessage(jobId.toString(), false)
+
+        verify(ttsClient, never()).synthesize(any(), any(), any())
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("FAILED"))
+    }
+
+    @Test
+    fun `점검은 기한이 지나도 방금 처리를 시작한 작업은 끝내지 않는다`() {
+        val jobId = createJobId("""{"text":"기한 직전에 시작한 작업","presetVoice":"SEOHYEON"}""")
+        dubbingJobService.claim(jobId, redelivered = false)
+        // 시도는 진행 중인데 접수한 지는 3분이 지난 상황을 만든다
+        passTimeSinceCreated(jobId, "3 minutes")
+
+        worker.checkStuckJobs()
+
+        verify(messagePublisher, never()).publish(any(), any())
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("PROCESSING"))
+        // 시작한 시도는 끝까지 한다
+        assertTrue(dubbingJobService.complete(jobId, "dubbings/test/$jobId.mp3"))
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("COMPLETED"))
+    }
+
+    @Test
+    fun `점검은 기한이 지났고 처리 도중 멈춘 작업을 FAILED로 끝낸다`() {
+        val jobId = createJobId("""{"text":"처리 도중 멈춘 채 기한을 넘긴 작업","presetVoice":"SEOHYEON"}""")
+        dubbingJobService.claim(jobId, redelivered = false)
+        // 7분 전에 접수했고 6분 전에 처리를 시작한 뒤로 소식이 없는 상황을 만든다 (PROCESSING의 기준은 5분)
+        passTimeSinceCreated(jobId, "7 minutes")
+        jdbcTemplate.update("update dubbing_jobs set started_at = started_at - interval '6 minutes' where id = ?", jobId)
+
+        worker.checkStuckJobs()
+
+        verify(messagePublisher, never()).publish(any(), any())
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("FAILED"))
+    }
+
+    @Test
+    fun `일시적인 오류가 나도 다음 시도가 기한 뒤이면 기다리지 않고 FAILED로 끝낸다`() {
+        whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "429"))
+        val jobId = createJobId("""{"text":"기한이 얼마 남지 않은 작업","presetVoice":"SEOHYEON"}""")
+        // 기한(120초)까지 8초가 남았다. 다시 시도하려면 10초를 기다려야 한다
+        passTimeSinceCreated(jobId, "112 seconds")
+
+        worker.onJobMessage(jobId.toString(), false)
+
+        verify(ttsClient, times(1)).synthesize(any(), any(), any())
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("FAILED"))
+        assertEquals(0, outboxCount(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId))
+        assertEquals("기한이 지났습니다 (마지막 오류: 429)", failureReasonOf(jobId))
+    }
+
+    @Test
+    fun `FAILED로 끝난 작업을 끝난 이유마다 지표로 센다`() {
+        val deadlineBefore = failedCount(DubbingJobService.REASON_DEADLINE)
+        val errorBefore = failedCount(DubbingJobService.REASON_ERROR)
+
+        // 기한을 넘긴 작업 둘: 하나는 메시지를 받은 쪽이 끝내고, 하나는 점검이 끝낸다
+        val byMessage = createJobId("""{"text":"기한 초과 1","presetVoice":"SEOHYEON"}""")
+        passTimeSinceCreated(byMessage, "3 minutes")
+        worker.onJobMessage(byMessage.toString(), false)
+        val byCheck = createJobId("""{"text":"기한 초과 2","presetVoice":"SEOHYEON"}""")
+        passTimeSinceCreated(byCheck, "3 minutes")
+        worker.checkStuckJobs()
+        // 업체가 거절한 작업 하나
+        whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.INVALID_INPUT, "422"))
+        val rejected = createJobId("""{"text":"입력 오류","presetVoice":"SEOHYEON"}""")
+        worker.onJobMessage(rejected.toString(), false)
+
+        assertEquals(deadlineBefore + 2, failedCount(DubbingJobService.REASON_DEADLINE))
+        assertEquals(errorBefore + 1, failedCount(DubbingJobService.REASON_ERROR))
     }
 
     // ==================== 처리 결과 ====================
@@ -534,6 +657,23 @@ class DubbingJobApiTest {
      */
     private fun passRetryDelay(jobId: Long) {
         jdbcTemplate.update("update dubbing_jobs set next_attempt_at = next_attempt_at - interval '1 minute' where id = ?", jobId)
+    }
+
+    /**
+     * 접수한 뒤로 시간이 지난 상황을 만든다. 접수 시각을 과거로 옮긴다.
+     * @param interval PostgreSQL의 기간 표기. 예: "30 seconds", "3 minutes"
+     */
+    private fun passTimeSinceCreated(jobId: Long, interval: String) {
+        jdbcTemplate.update("update dubbing_jobs set created_at = created_at - cast(? as interval) where id = ?", interval, jobId)
+    }
+
+    private fun failureReasonOf(jobId: Long): String? {
+        return jdbcTemplate.queryForObject("select failure_reason from dubbing_jobs where id = ?", String::class.java, jobId)
+    }
+
+    /** FAILED로 끝난 작업의 수를 세는 지표의 지금 값. reason은 끝난 이유다. */
+    private fun failedCount(reason: String): Double {
+        return meterRegistry.counter(DubbingJobService.FAILED_METRIC, "reason", reason).count()
     }
 
     private fun attemptsOf(jobId: Long): Int {

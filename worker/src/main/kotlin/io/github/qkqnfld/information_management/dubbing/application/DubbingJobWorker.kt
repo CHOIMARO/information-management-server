@@ -20,8 +20,8 @@ import org.springframework.stereotype.Component
  * 처리는 모두 메시지가 시작시킨다.
  * - onJobMessage: RabbitMQ 큐에서 작업 id를 받으면 그 작업을 처리한다.
  *   새 작업, 다시 시도할 작업, 서버가 멈춰서 되돌아온 작업이 모두 메시지로 온다.
- * - republishStuckJobs: DB를 확인하는 점검이다. 작업을 직접 처리하지 않는다.
- *   오래 멈춘 작업을 찾아 그 id를 큐에 다시 넣기만 한다.
+ * - checkStuckJobs: DB를 확인하는 점검이다. 작업을 직접 처리하지 않는다.
+ *   기한이 지난 작업을 FAILED로 끝내고, 아직 기한 안인데 멈춘 작업의 id를 큐에 다시 넣는다.
  *   30초마다 DubbingStuckJobScheduler가 이 메서드를 부른다.
  *
  * 메시지를 보내는 일은 보낼 편지함(Outbox)이 맡는다 (메시지 큐 실습 5단계).
@@ -50,17 +50,30 @@ class DubbingJobWorker(
     private val log = LoggerFactory.getLogger(DubbingJobWorker::class.java)
 
     /**
-     * 점검: 오래 멈춘 작업을 찾아 그 id를 큐에 다시 넣는다. 작업을 직접 처리하지 않는다.
+     * 점검: 멈춘 작업을 찾아 정리한다. 작업을 직접 처리하지 않는다.
      * 주기마다 DubbingStuckJobScheduler가 부른다. 테스트는 이 메서드를 직접 부른다.
      *
-     * 보낼 편지함을 거치지 않고 브로커로 바로 보낸다. 이 점검은 DB의 상태를 바꾸지 않는다.
+     * 멈춘 작업을 기한으로 나눠서 다룬다.
+     * 1. 기한이 지난 작업: FAILED로 끝낸다 (DubbingJobService.failExpiredJobs). 더는 시도하지 않는다.
+     * 2. 아직 기한 안인 작업: 메시지를 다시 보낸다. 받는 쪽이 그 작업을 시작한다.
+     * 순서가 중요하다. 먼저 끝내야 기한이 지난 작업의 메시지를 다시 보내지 않는다.
+     */
+    fun checkStuckJobs() {
+        dubbingJobService.failExpiredJobs()
+        republishStuckJobs()
+    }
+
+    /**
+     * 오래 멈춘 작업을 찾아 그 id를 큐에 다시 넣는다.
+     *
+     * 보낼 편지함을 거치지 않고 브로커로 바로 보낸다. 다시 보내는 일은 DB의 상태를 바꾸지 않는다.
      * 그래서 메시지와 함께 저장할 변경이 없다. 보내지 못해도 다음 점검이 다시 보낸다.
      *
-     * 이 점검은 "메시지가 사라진 작업"과 "큐에서 차례를 기다리는 작업"을 구분하지 못한다.
+     * "메시지가 사라진 작업"과 "큐에서 차례를 기다리는 작업"은 구분하지 못한다.
      * 큐가 기준 시간보다 오래 밀리면, 이미 메시지가 있는 작업의 id도 한 번 더 넣는다.
      * 그래도 안전하다. 받는 쪽이 DB의 상태를 확인하고, 이미 가져간 작업의 메시지는 버린다.
      */
-    fun republishStuckJobs() {
+    private fun republishStuckJobs() {
         val jobIds = dubbingJobService.findStuckJobIds()
         if (jobIds.isEmpty()) return
         log.warn("오래 멈춘 작업의 메시지를 다시 보냄: jobIds={}", jobIds)

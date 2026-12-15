@@ -8,7 +8,7 @@ package io.github.qkqnfld.information_management.common.messaging
  * 도메인의 상태를 바꾸면서 보내는 메시지는 이 계약을 직접 쓰지 않는다. 보낼 편지함(Outbox)에 넣는다.
  * 이 계약을 직접 쓰는 곳은 두 종류다.
  * - Outbox: 보낼 편지함의 메시지를 브로커로 옮긴다 (publishAll).
- * - 주기적으로 다시 도는 점검: 상태를 바꾸지 않고 신호만 다시 보낸다 (publish, 예: DubbingJobWorker.republishStuckJobs).
+ * - 주기적으로 다시 도는 점검: 멈춘 작업의 신호만 다시 보낸다. 그 작업의 상태는 바꾸지 않는다 (publish, 예: DubbingJobWorker.checkStuckJobs).
  */
 interface MessagePublisher {
 

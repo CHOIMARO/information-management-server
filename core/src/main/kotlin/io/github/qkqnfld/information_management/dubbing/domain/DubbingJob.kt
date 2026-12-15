@@ -8,6 +8,7 @@ import jakarta.persistence.GeneratedValue
 import jakarta.persistence.GenerationType
 import jakarta.persistence.Id
 import jakarta.persistence.Table
+import java.time.Duration
 import java.time.LocalDateTime
 
 /**
@@ -146,6 +147,17 @@ class DubbingJob(
     }
 
     fun hasAttemptsLeft(maxAttempts: Int): Boolean = attempts < maxAttempts
+
+    /**
+     * 기한이 지났는지. 기한은 접수한 시각부터 잰다.
+     * 기한이 지난 작업은 새 시도를 시작하지 않는다. 이미 시작한 시도는 끝까지 한다.
+     *
+     * @param deadline 접수한 뒤에 새 시도를 시작할 수 있는 시간
+     * @param at 새 시도를 시작하려는 시각. 다시 시도할 작업이면 다음 시도 시각을 넘긴다
+     */
+    fun isExpired(deadline: Duration, at: LocalDateTime = LocalDateTime.now()): Boolean {
+        return !at.isBefore(createdAt.plus(deadline))
+    }
 
     companion object {
         /** 한 번에 더빙할 수 있는 최대 글자 수 (PRD 9.5). Typecast는 글자 수로 과금하므로 크레딧도 보호한다. */

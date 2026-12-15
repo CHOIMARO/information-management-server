@@ -114,7 +114,7 @@ class WorkerServerTest {
         val expected = listOf(
             "WithdrawalTaskWorker.processNext",
             "OutboxRelayScheduler.relayPending",
-            "DubbingStuckJobScheduler.republishStuckJobs",
+            "DubbingStuckJobScheduler.checkStuckJobs",
             "RefreshTokenCleanupScheduler.deleteExpiredTokens",
             "OutboxCleanupScheduler.deleteOldPublishedMessages",
             "BacklogMetrics.sample",
@@ -133,7 +133,7 @@ class WorkerServerTest {
         // 이 프로그램의 실제 설정으로 확인한다 (잠금 설정, 프록시, V9의 테이블).
         applicationContext.getBean(RefreshTokenCleanupScheduler::class.java).deleteExpiredTokens()
         applicationContext.getBean(OutboxCleanupScheduler::class.java).deleteOldPublishedMessages()
-        applicationContext.getBean(DubbingStuckJobScheduler::class.java).republishStuckJobs()
+        applicationContext.getBean(DubbingStuckJobScheduler::class.java).checkStuckJobs()
 
         val names = JdbcTemplate(applicationContext.getBean(DataSource::class.java))
             .queryForList("select name from shedlock order by name", String::class.java)

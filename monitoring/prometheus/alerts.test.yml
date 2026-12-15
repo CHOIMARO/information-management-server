@@ -235,3 +235,54 @@ tests:
             exp_annotations:
               summary: "서버의 지표를 읽을 수 없다"
               description: "Prometheus가 host:9081의 지표를 1분 넘게 읽지 못했다."
+
+  - name: 더빙 작업이 실패로 끝나면 그 이유의 경보가 5분 동안 울린다
+    interval: 15s
+    input_series:
+      # 2분에 작업 하나가 기한을 넘겨 FAILED가 되었다. 지표는 시작할 때부터 0으로 있다.
+      - series: 'dubbing_jobs_failed_total{job="server", instance="host:9081", reason="deadline"}'
+        values: '0x8 1x40'
+      # 다른 이유로 끝난 작업은 없다
+      - series: 'dubbing_jobs_failed_total{job="server", instance="host:9081", reason="attempts"}'
+        values: '0x48'
+    alert_rule_test:
+      # 2분: 아직 실패가 없다
+      - eval_time: 2m
+        alertname: DubbingJobsFailing
+        exp_alerts: []
+      # 3분: 울린다. for가 없어서 바로 울린다
+      - eval_time: 3m
+        alertname: DubbingJobsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              reason: deadline
+            exp_annotations:
+              summary: "더빙 작업이 실패로 끝나고 있다 (deadline)"
+              description: "최근 5분 동안 FAILED가 된 작업이 있다. dubbing_jobs의 failure_reason과 서버 로그를 확인한다."
+      # 8분: 최근 5분 동안 늘어난 양이 0이다. 스스로 꺼졌다
+      - eval_time: 8m
+        alertname: DubbingJobsFailing
+        exp_alerts: []
+
+  - name: 프로그램이 여러 개여도 이유마다 경보는 하나이고 목소리 삭제는 울리지 않는다
+    interval: 15s
+    input_series:
+      # 두 프로그램이 각각 재시도 한도를 넘긴 작업을 하나씩 끝냈다
+      - series: 'dubbing_jobs_failed_total{job="server", instance="host:9081", reason="attempts"}'
+        values: '0x4 1x20'
+      - series: 'dubbing_jobs_failed_total{job="server", instance="host:9082", reason="attempts"}'
+        values: '0x6 1x18'
+      # 사용자가 내 목소리를 지워서 끝난 작업. 사용자가 한 일이다
+      - series: 'dubbing_jobs_failed_total{job="server", instance="host:9081", reason="voice-deleted"}'
+        values: '0x4 3x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: DubbingJobsFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              reason: attempts
+            exp_annotations:
+              summary: "더빙 작업이 실패로 끝나고 있다 (attempts)"
+              description: "최근 5분 동안 FAILED가 된 작업이 있다. dubbing_jobs의 failure_reason과 서버 로그를 확인한다."
