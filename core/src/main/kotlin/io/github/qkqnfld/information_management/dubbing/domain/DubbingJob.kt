@@ -149,6 +149,19 @@ class DubbingJob(
     fun hasAttemptsLeft(maxAttempts: Int): Boolean = attempts < maxAttempts
 
     /**
+     * 이 시도가 지금도 이 작업을 맡고 있는지.
+     *
+     * 처리를 시작할 때마다 시도 횟수가 1 오른다 (start). 그 값이 그 실행의 시도 번호다.
+     * 다른 실행이 작업을 이어받으면 시도 횟수가 다시 오른다. 그러면 먼저 시작한 실행의 번호는 맞지 않는다.
+     * 결과를 기록하기 전에 이 값을 확인하면, 늦게 끝난 옛 실행이 새 실행의 결과를 덮어쓰지 못한다.
+     *
+     * @param attempt 결과를 기록하려는 실행의 시도 번호
+     */
+    fun isCurrentAttempt(attempt: Int): Boolean {
+        return status == DubbingJobStatus.PROCESSING && attempts == attempt
+    }
+
+    /**
      * 기한이 지났는지. 기한은 접수한 시각부터 잰다.
      * 기한이 지난 작업은 새 시도를 시작하지 않는다. 이미 시작한 시도는 끝까지 한다.
      *

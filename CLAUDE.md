@@ -142,6 +142,12 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   기한은 메시지를 받은 쪽(claim), 실패를 기록하는 쪽(recordFailure. 다음 시도 시각이 기한 뒤이면 바로 끝낸다), 점검(failExpiredJobs)이 확인한다.
   이미 시작한 시도는 끊지 않는다. PROCESSING의 기준(stale-after-minutes, 5분)은 시도 한 번의 최대 시간보다 길어야 한다 (짧으면 두 번 합성한다).
   그 기준이 기한보다 길어서, PROCESSING에 오래 남은 작업은 이어받지 않고 점검이 FAILED로 끝낸다 (서버가 죽은 경우는 브로커가 곧바로 다시 전달한다).
+  같은 작업을 두 실행이 함께 처리할 수 있다 (합성하는 동안 브로커와의 연결이 끊기면 브로커가 메시지를 다른 서버에 다시 전달한다).
+  처리를 시작할 때마다 시도 횟수(attempts)가 오른다. 그 값이 그 실행의 시도 번호다 (DubbingTask.attempt. 펜싱 토큰).
+  결과를 기록할 때(complete, recordFailure) 그 번호를 넘긴다. 다른 실행이 작업을 이어받았으면 번호가 맞지 않아서 기록을 거절한다.
+  결과를 기록하는 메서드를 추가하면 같은 확인을 넣는다 (DubbingJob.isCurrentAttempt. 행을 잠근 채로 확인한다).
+  파일 키에도 시도 번호가 있다 (dubbings/{회원 id}/{작업 id}-{시도 번호}.mp3). 완료를 거절당한 실행은 자기 파일만 지운다.
+  완료한 실행은 앞의 시도가 남긴 파일을 지운다. 합성은 실행마다 하므로 크레딧은 두 번 쓴다 (막지 못한다).
   작업을 FAILED로 끝내는 곳은 DubbingJobService의 fail 하나다. 끝난 이유를 지표로 센다 (dubbing.jobs.failed, reason 태그: deadline, attempts, error, voice-deleted).
   reason 값을 추가하면 DubbingJobService.FAILURE_REASONS에도 추가한다 (지표를 시작할 때 0으로 만들어 둔다).
   테스트는 created_at을 과거로 옮겨서 시간이 지난 상황을 만든다 (DubbingJobApiTest.passTimeSinceCreated).

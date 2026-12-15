@@ -241,18 +241,39 @@ class DubbingJobService(
             return null
         }
         job.start(now)
-        return DubbingTask(jobId = job.id, memberId = job.memberId, text = job.text, voice = voice, speed = job.speed)
+        return DubbingTask(
+            jobId = job.id,
+            memberId = job.memberId,
+            attempt = job.attempts,
+            text = job.text,
+            voice = voice,
+            speed = job.speed,
+        )
     }
 
     /**
      * 결과 파일 업로드를 마친 작업을 완료 처리한다.
-     * @return 작업이 처리 도중 삭제되었거나 이미 다른 상태로 바뀌었으면 false
+     *
+     * 이 실행이 지금도 그 작업을 맡고 있을 때만 완료한다 (DubbingJob.isCurrentAttempt).
+     * 같은 작업을 두 실행이 함께 처리하는 경우가 있다. 예: 합성하는 동안 브로커와의 연결이 끊겨서
+     * 브로커가 메시지를 다른 서버에 다시 전달했다. 뒤에 시작한 실행이 작업을 이어받으면 시도 횟수가 오른다.
+     * 먼저 시작한 실행이 늦게 끝나도, 그 실행의 시도 번호가 맞지 않으므로 여기서 거절한다.
+     * 이런 번호를 펜싱 토큰이라고 부른다.
+     *
+     * 행을 잠그고 확인한다. 확인과 기록 사이에 다른 실행이 작업을 이어받지 못한다.
+     *
+     * @param attempt 이 실행의 시도 번호 (DubbingTask.attempt)
+     * @return 완료하지 못했으면 false. 작업이 삭제되었다, 이미 끝났다, 다른 실행이 이어받았다 중 하나다.
+     *   이때 부른 쪽이 올린 파일은 쓰이지 않는다. 부른 쪽이 그 파일을 지운다.
      */
     @Transactional
-    fun complete(jobId: Long, audioKey: String): Boolean {
-        val job = dubbingJobRepository.findByIdOrNull(jobId)
-        if (job == null || job.status != DubbingJobStatus.PROCESSING) {
-            log.warn("완료 처리를 건너뜀: jobId={}, status={}", jobId, job?.status)
+    fun complete(jobId: Long, attempt: Int, audioKey: String): Boolean {
+        val job = dubbingJobRepository.findUnfinishedByIdForUpdate(jobId)
+        if (job == null || !job.isCurrentAttempt(attempt)) {
+            log.warn(
+                "완료 처리를 건너뜀: jobId={}, attempt={}, 지금의 상태={}, 지금의 시도 횟수={}",
+                jobId, attempt, job?.status, job?.attempts,
+            )
             return false
         }
         job.complete(audioKey)
@@ -272,11 +293,28 @@ class DubbingJobService(
      * 같은 작업의 다른 메시지(중복)는 막지 못한다. 그 메시지는 claim이 이 시각을 보고 막는다.
      *
      * 다음 시도 시각이 기한 뒤이면 기다리지 않고 지금 FAILED로 끝낸다. 기다려도 그 시도는 시작하지 못한다.
+     *
+     * 이 실행이 지금도 그 작업을 맡고 있을 때만 기록한다 (complete와 같은 확인).
+     * 확인하지 않으면, 늦게 실패한 옛 실행이 이어받은 실행의 작업을 PENDING이나 FAILED로 바꾼다.
+     *
+     * @param attempt 이 실행의 시도 번호 (DubbingTask.attempt)
      */
     @Transactional
-    fun recordFailure(jobId: Long, reason: String, retryable: Boolean, now: LocalDateTime = LocalDateTime.now()) {
-        val job = dubbingJobRepository.findByIdOrNull(jobId)
-        if (job == null || job.status != DubbingJobStatus.PROCESSING) return
+    fun recordFailure(
+        jobId: Long,
+        attempt: Int,
+        reason: String,
+        retryable: Boolean,
+        now: LocalDateTime = LocalDateTime.now(),
+    ) {
+        val job = dubbingJobRepository.findUnfinishedByIdForUpdate(jobId)
+        if (job == null || !job.isCurrentAttempt(attempt)) {
+            log.warn(
+                "실패 기록을 건너뜀: jobId={}, attempt={}, 지금의 상태={}, 지금의 시도 횟수={}, reason={}",
+                jobId, attempt, job?.status, job?.attempts, reason,
+            )
+            return
+        }
         val nextAttemptAt = now.plus(Duration.ofMillis(retryDelayMs))
         when {
             !retryable -> fail(job, REASON_ERROR, reason, now)
@@ -357,10 +395,14 @@ data class DubbingJobResult(
 /**
  * Worker가 트랜잭션 밖에서 쓰는 작업 정보 사본.
  * 엔티티를 트랜잭션 밖으로 가져가지 않으려고 필요한 값만 복사한다.
+ *
+ * @property attempt 이 실행의 시도 번호 (1부터). 결과를 기록할 때 이 번호를 다시 넘긴다 (complete, recordFailure).
+ *   그 사이에 다른 실행이 작업을 이어받았으면 번호가 맞지 않아서 기록이 거절된다.
  */
 data class DubbingTask(
     val jobId: Long,
     val memberId: Long,
+    val attempt: Int,
     val text: String,
     val voice: TtsVoice,
     val speed: Double,

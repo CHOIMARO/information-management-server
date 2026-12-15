@@ -3,6 +3,7 @@ package io.github.qkqnfld.information_management.dubbing
 import io.github.qkqnfld.information_management.common.messaging.MessagePublisher
 import io.github.qkqnfld.information_management.dubbing.application.DubbingJobService
 import io.github.qkqnfld.information_management.dubbing.application.DubbingJobWorker
+import io.github.qkqnfld.information_management.dubbing.domain.DubbingJobStatus
 import io.github.qkqnfld.information_management.dubbing.domain.PresetVoice
 import io.github.qkqnfld.information_management.dubbing.infrastructure.AudioStorage
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobRepository
@@ -19,6 +20,7 @@ import org.mockito.kotlin.any
 import org.mockito.kotlin.anyOrNull
 import org.mockito.kotlin.argThat
 import org.mockito.kotlin.eq
+import org.mockito.kotlin.inOrder
 import org.mockito.kotlin.never
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
@@ -45,6 +47,8 @@ import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -284,6 +288,97 @@ class DubbingJobApiTest {
             .andExpect(jsonPath("$.status").value("PROCESSING"))
     }
 
+    // ==================== 두 실행이 겹치는 경우 (시도 번호 확인) ====================
+
+    @Test
+    fun `늦게 끝난 옛 실행은 이어받은 실행이 완료한 파일을 지우지 않는다`() {
+        val jobId = createJobId("""{"text":"두 실행이 겹침","presetVoice":"SEOHYEON"}""")
+        // 첫 실행(시도 1)이 합성하는 동안 브로커와의 연결이 끊긴 상황을 만든다.
+        // 브로커가 메시지를 다시 전달하고, 그 메시지를 받은 실행(시도 2)이 먼저 끝난다.
+        whenever(ttsClient.synthesize(any(), any(), any()))
+            .thenAnswer {
+                worker.onJobMessage(jobId.toString(), true)
+                byteArrayOf(1, 2, 3)
+            }
+            .thenReturn(byteArrayOf(4, 5, 6))
+
+        worker.onJobMessage(jobId.toString(), false)
+
+        verify(ttsClient, times(2)).synthesize(any(), any(), any())
+        // 작업은 이어받은 실행의 결과로 끝났다
+        val job = assertNotNull(dubbingJobRepository.findByIdOrNull(jobId))
+        assertEquals(DubbingJobStatus.COMPLETED, job.status)
+        assertTrue(job.audioKey!!.endsWith("/$jobId-2.mp3"))
+        // 옛 실행은 파일을 올린 뒤에 완료를 거절당하고, 자기 파일(시도 1)만 지운다
+        val order = inOrder(audioStorage)
+        order.verify(audioStorage).upload(argThat { endsWith("/$jobId-1.mp3") }, any(), any())
+        order.verify(audioStorage).delete(argThat { endsWith("/$jobId-1.mp3") })
+        // 완료된 작업의 파일(시도 2)은 남는다
+        verify(audioStorage, never()).delete(argThat { endsWith("/$jobId-2.mp3") })
+    }
+
+    @Test
+    fun `이어받은 실행이 처리하는 동안 옛 실행의 결과 기록은 거절한다`() {
+        val jobId = createJobId("""{"text":"옛 실행의 늦은 기록","presetVoice":"SEOHYEON"}""")
+        val first = assertNotNull(dubbingJobService.claim(jobId, redelivered = false))
+        // 브로커가 메시지를 다시 전달해서 다른 실행이 작업을 이어받는다
+        val second = assertNotNull(dubbingJobService.claim(jobId, redelivered = true))
+        assertEquals(1, first.attempt)
+        assertEquals(2, second.attempt)
+
+        // 옛 실행이 늦게 실패한다. 이어받은 실행의 작업을 PENDING이나 FAILED로 바꾸지 않는다
+        dubbingJobService.recordFailure(jobId, first.attempt, "429", retryable = true)
+        dubbingJobService.recordFailure(jobId, first.attempt, "400", retryable = false)
+        assertEquals(DubbingJobStatus.PROCESSING, dubbingJobRepository.findByIdOrNull(jobId)?.status)
+        assertEquals(0, outboxCount(DubbingQueueConfig.DUBBING_JOB_WAIT_QUEUE, jobId))
+
+        // 옛 실행이 늦게 끝난다. 그 결과로 완료하지 않는다
+        assertFalse(dubbingJobService.complete(jobId, first.attempt, "dubbings/test/$jobId-1.mp3"))
+        assertEquals(DubbingJobStatus.PROCESSING, dubbingJobRepository.findByIdOrNull(jobId)?.status)
+
+        // 이어받은 실행의 결과는 기록한다
+        assertTrue(dubbingJobService.complete(jobId, second.attempt, "dubbings/test/$jobId-2.mp3"))
+        val job = assertNotNull(dubbingJobRepository.findByIdOrNull(jobId))
+        assertEquals(DubbingJobStatus.COMPLETED, job.status)
+        assertEquals("dubbings/test/$jobId-2.mp3", job.audioKey)
+    }
+
+    @Test
+    fun `완료한 실행은 앞의 시도가 남긴 파일을 지운다`() {
+        val jobId = createJobId("""{"text":"앞의 시도가 남긴 파일","presetVoice":"SEOHYEON"}""")
+        // 첫 실행(시도 1)이 파일을 올린 뒤에 결과를 기록하지 못하고 멈춘 상황을 만든다
+        dubbingJobService.claim(jobId, redelivered = false)
+
+        worker.onJobMessage(jobId.toString(), true)
+
+        verify(audioStorage).upload(argThat { endsWith("/$jobId-2.mp3") }, any(), any())
+        // 시도마다 파일 키가 달라서 덮어쓰지 않는다. 그래서 완료한 실행이 앞의 시도의 파일을 지운다
+        verify(audioStorage).delete(argThat { endsWith("/$jobId-1.mp3") })
+        verify(audioStorage, never()).delete(argThat { endsWith("/$jobId-2.mp3") })
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(jsonPath("$.status").value("COMPLETED"))
+    }
+
+    @Test
+    fun `처리하는 사이에 사용자가 작업을 삭제하면 올린 파일을 지운다`() {
+        val jobId = createJobId("""{"text":"처리 중에 삭제","presetVoice":"SEOHYEON"}""")
+        // 합성하는 동안 사용자가 작업을 삭제한 상황을 만든다
+        whenever(ttsClient.synthesize(any(), any(), any())).thenAnswer {
+            mockMvc.perform(delete("/dubbing-jobs/$jobId").authed())
+                .andExpect(status().isNoContent)
+            byteArrayOf(1, 2, 3)
+        }
+
+        worker.onJobMessage(jobId.toString(), false)
+
+        // 완료할 작업이 없다. 이 실행이 올린 파일은 쓰이지 않으므로 지운다
+        val order = inOrder(audioStorage)
+        order.verify(audioStorage).upload(argThat { endsWith("/$jobId-1.mp3") }, any(), any())
+        order.verify(audioStorage).delete(argThat { endsWith("/$jobId-1.mp3") })
+        mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
+            .andExpect(status().isNotFound)
+    }
+
     // ==================== 점검 (멈춘 작업의 메시지 다시 보내기) ====================
     // 점검은 보낼 편지함을 거치지 않고 브로커로 바로 보낸다. 그래서 MessagePublisher를 불렀는지로 확인한다.
     // 기준: PENDING인 채 20초가 지난 작업의 메시지를 다시 보낸다. 작업의 기한(2분)은 아래 "기한"에서 다룬다.
@@ -398,7 +493,7 @@ class DubbingJobApiTest {
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("PROCESSING"))
         // 시작한 시도는 끝까지 한다
-        assertTrue(dubbingJobService.complete(jobId, "dubbings/test/$jobId.mp3"))
+        assertTrue(dubbingJobService.complete(jobId, attempt = 1, audioKey = "dubbings/test/$jobId-1.mp3"))
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(jsonPath("$.status").value("COMPLETED"))
     }
@@ -464,7 +559,8 @@ class DubbingJobApiTest {
         worker.onJobMessage(jobId.toString(), false)
 
         verify(ttsClient).synthesize("안녕하세요", TtsVoice.Preset(PresetVoice.SEOHYEON), 1.0)
-        verify(audioStorage).upload(argThat { startsWith("dubbings/") && endsWith("/$jobId.mp3") }, any(), eq("audio/mpeg"))
+        // 파일 키에는 시도 번호가 들어간다 (첫 시도는 1)
+        verify(audioStorage).upload(argThat { startsWith("dubbings/") && endsWith("/$jobId-1.mp3") }, any(), eq("audio/mpeg"))
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(status().isOk)
             .andExpect(jsonPath("$.status").value("COMPLETED"))
@@ -630,7 +726,7 @@ class DubbingJobApiTest {
         mockMvc.perform(delete("/dubbing-jobs/$jobId").authed())
             .andExpect(status().isNoContent)
 
-        verify(audioStorage).delete(argThat { endsWith("/$jobId.mp3") })
+        verify(audioStorage).delete(argThat { endsWith("/$jobId-1.mp3") })
         mockMvc.perform(get("/dubbing-jobs/$jobId").authed())
             .andExpect(status().isNotFound)
     }

@@ -102,9 +102,12 @@ interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
     ): DubbingJob?
 
     /**
-     * 메시지로 받은 작업 id로 아직 끝나지 않은(PENDING 또는 PROCESSING) 작업을 가져오고 그 행을 잠근다.
-     * 브로커가 다시 전달한 메시지에만 쓴다 (메시지 큐 실습 3단계).
-     * 그 메시지를 먼저 받은 서버가 처리 도중 멈췄을 수 있으므로, 방금 PROCESSING이 된 작업도 가져온다.
+     * 작업 id로 아직 끝나지 않은(PENDING 또는 PROCESSING) 작업을 가져오고 그 행을 잠근다. 쓰는 곳은 둘이다.
+     *
+     * 1. 브로커가 다시 전달한 메시지 (메시지 큐 실습 3단계).
+     *    그 메시지를 먼저 받은 서버가 처리 도중 멈췄을 수 있으므로, 방금 PROCESSING이 된 작업도 가져온다.
+     * 2. 처리 결과의 기록 (DubbingJobService.complete, recordFailure).
+     *    행을 잠근 채로 시도 번호를 확인한다. 확인과 기록 사이에 다른 실행이 작업을 이어받지 못한다.
      */
     @Query(
         value = "select * from dubbing_jobs where id = :id and status in ('PENDING', 'PROCESSING') for update",

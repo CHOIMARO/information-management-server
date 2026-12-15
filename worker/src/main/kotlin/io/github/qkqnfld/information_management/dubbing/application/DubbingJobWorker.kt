@@ -128,22 +128,66 @@ class DubbingJobWorker(
         }
     }
 
-    /** 가져온 작업 하나를 합성하고 올린 뒤 결과를 기록한다. */
+    /**
+     * 가져온 작업 하나를 합성하고 올린 뒤 결과를 기록한다.
+     *
+     * 같은 작업을 두 실행이 함께 처리할 수 있다 (최소 한 번 실행).
+     * 예: 합성하는 동안 브로커와의 연결이 끊겨서, 브로커가 메시지를 다른 서버에 다시 전달했다.
+     * 두 실행이 서로의 결과를 망가뜨리지 않게 하는 장치가 둘이다.
+     * 1. 결과를 기록할 때 시도 번호를 넘긴다. 작업을 이어받은 실행이 있으면 옛 실행의 기록은 거절된다.
+     * 2. 파일 키에 시도 번호를 넣는다. 실행마다 파일이 다르다. 그래서 자기 파일을 지워도 다른 실행의 파일은 남는다.
+     */
     private fun process(task: DubbingTask) {
+        val audioKey = audioKeyOf(task, task.attempt)
         try {
             val audio = ttsClient.synthesize(task.text, task.voice, task.speed)
-            val audioKey = "dubbings/${task.memberId}/${task.jobId}.mp3"
             audioStorage.upload(audioKey, audio, AUDIO_CONTENT_TYPE)
-            if (!dubbingJobService.complete(task.jobId, audioKey)) {
-                // 처리하는 사이에 사용자가 작업을 삭제했다 → 방금 올린 파일도 지운다
-                audioStorage.delete(audioKey)
+            if (dubbingJobService.complete(task.jobId, task.attempt, audioKey)) {
+                deleteEarlierAttemptFiles(task)
+            } else {
+                // 작업이 삭제되었거나, 이미 끝났거나, 다른 실행이 이어받았다. 이 실행이 올린 파일은 쓰이지 않는다.
+                deleteUnusedFile(audioKey)
             }
         } catch (e: TtsException) {
-            dubbingJobService.recordFailure(task.jobId, e.message ?: "TTS 실패", retryable = e.type == TtsErrorType.TEMPORARY)
+            dubbingJobService.recordFailure(
+                task.jobId, task.attempt, e.message ?: "TTS 실패", retryable = e.type == TtsErrorType.TEMPORARY,
+            )
         } catch (e: Exception) {
             // S3 업로드 실패처럼 예상하지 못한 오류는 일시적인 문제로 보고 재시도한다
-            log.error("더빙 작업 처리 실패: jobId={}", task.jobId, e)
-            dubbingJobService.recordFailure(task.jobId, e.message ?: e.javaClass.simpleName, retryable = true)
+            log.error("더빙 작업 처리 실패: jobId={}, attempt={}", task.jobId, task.attempt, e)
+            dubbingJobService.recordFailure(
+                task.jobId, task.attempt, e.message ?: e.javaClass.simpleName, retryable = true,
+            )
+        }
+    }
+
+    /**
+     * 결과 파일의 S3 키. 시도마다 다르다.
+     * 키가 같으면 늦게 끝난 실행이 자기 파일을 지울 때 완료된 작업의 파일이 지워진다.
+     */
+    private fun audioKeyOf(task: DubbingTask, attempt: Int): String {
+        return "dubbings/${task.memberId}/${task.jobId}-$attempt.mp3"
+    }
+
+    /**
+     * 앞의 시도가 남긴 파일을 지운다. 완료한 실행이 부른다.
+     *
+     * 앞의 시도가 파일을 올린 뒤에 결과를 기록하지 못하고 끝났으면 그 파일이 남는다 (예: 올린 직후에 서버가 멈췄다).
+     * 시도마다 키가 달라서 다음 시도가 그 파일을 덮어쓰지 않는다. 그래서 여기서 지운다.
+     * 없는 키를 지워도 S3는 오류를 내지 않는다.
+     */
+    private fun deleteEarlierAttemptFiles(task: DubbingTask) {
+        for (attempt in 1 until task.attempt) {
+            deleteUnusedFile(audioKeyOf(task, attempt))
+        }
+    }
+
+    /** 쓰이지 않는 파일을 지운다. 지우지 못해도 작업의 결과는 바뀌지 않는다. 그래서 예외를 밖으로 내지 않는다. */
+    private fun deleteUnusedFile(audioKey: String) {
+        try {
+            audioStorage.delete(audioKey)
+        } catch (e: Exception) {
+            log.warn("쓰이지 않는 파일을 지우지 못함: audioKey={}, cause={}", audioKey, e.toString())
         }
     }
 
