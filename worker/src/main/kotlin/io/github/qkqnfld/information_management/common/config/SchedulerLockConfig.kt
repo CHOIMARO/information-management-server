@@ -1,6 +1,9 @@
 package io.github.qkqnfld.information_management.common.config
 
+import io.micrometer.core.instrument.MeterRegistry
 import net.javacrumbs.shedlock.core.LockProvider
+import net.javacrumbs.shedlock.core.LockingTaskExecutorListener
+import net.javacrumbs.shedlock.micrometer.MicrometerLockingTaskExecutorListener
 import net.javacrumbs.shedlock.provider.jdbctemplate.JdbcTemplateLockProvider
 import net.javacrumbs.shedlock.spring.annotation.EnableSchedulerLock
 import org.springframework.context.annotation.Bean
@@ -55,4 +58,35 @@ class SchedulerLockConfig {
                 .usingDbTime()
                 .build(),
         )
+
+    /**
+     * 잠금의 결과를 지표로 낸다 (Micrometer). ShedLock이 이 빈을 찾아서 잠금을 시도할 때마다 부른다.
+     *
+     * 필요한 이유: 잠금을 잡지 못해 건너뛴 실행도 Actuator의 실행 기록에는 SUCCESS다.
+     * 그 기록으로는 "이 프로그램이 실제로 실행했는가"와 "아무도 실행하지 않는가"를 알 수 없다.
+     *
+     * 지표 (모두 lock.name 태그로 잠금을 구분한다):
+     * - shedlock.lock.attempts: 잠금을 시도한 횟수
+     * - shedlock.lock.acquired: 잠금을 잡은 횟수 (이 프로그램이 실행했다)
+     * - shedlock.lock.not.acquired: 잡지 못한 횟수 (다른 프로그램이 쥐고 있어서 건너뛰었다)
+     * - shedlock.execution.duration: 실행에 걸린 시간
+     * - shedlock.execution.active: 지금 실행 중인 수
+     * 값은 프로그램마다 따로 센다. 모든 프로그램의 "잡은 횟수"를 더한 값이 작업이 실제로 실행된 횟수다.
+     *
+     * registerMetricsFor: 지표를 시작할 때 0으로 만들어 둔다. 하지 않으면 첫 실행 전에는 지표가 없다.
+     * 하루에 한 번 도는 작업은 새벽 4시까지 지표가 없게 된다. "없다"와 "0번이다"는 경보 규칙에서 다르게 다뤄진다.
+     */
+    @Bean
+    fun lockingTaskExecutorListener(meterRegistry: MeterRegistry): LockingTaskExecutorListener =
+        MicrometerLockingTaskExecutorListener(meterRegistry).apply {
+            registerMetricsFor(*LOCK_NAMES.toTypedArray())
+        }
+
+    companion object {
+        /**
+         * 잠금의 이름 전체. 지표를 미리 만들어 두는 데 쓴다.
+         * @SchedulerLock을 새로 붙이면 그 이름을 여기에 추가한다. 빠지면 SchedulerLockTest가 실패한다.
+         */
+        val LOCK_NAMES = listOf("dubbing-stuck-job-check", "refresh-token-cleanup", "outbox-cleanup")
+    }
 }

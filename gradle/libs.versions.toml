@@ -59,4 +59,6 @@ springdoc-openapi-starter-webmvc-ui = { module = "org.springdoc:springdoc-openap
 shedlock-spring = { module = "net.javacrumbs.shedlock:shedlock-spring", version.ref = "shedlock" }
 # 잠금을 DB의 테이블(shedlock)에 둔다
 shedlock-provider-jdbc-template = { module = "net.javacrumbs.shedlock:shedlock-provider-jdbc-template", version.ref = "shedlock" }
+# 잠금을 잡은 횟수와 잡지 못한 횟수를 지표로 낸다 (Micrometer)
+shedlock-micrometer = { module = "net.javacrumbs.shedlock:shedlock-micrometer", version.ref = "shedlock" }
 mockito-kotlin = { module = "org.mockito.kotlin:mockito-kotlin", version.ref = "mockito-kotlin" }

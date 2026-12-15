@@ -163,3 +163,75 @@ tests:
             exp_annotations:
               summary: "dubbing-jobs: 일이 밀리고 있다"
               description: "가장 오래 기다린 일이 12m 0s 동안 끝나지 않았다."
+
+  - name: 한 프로그램이 잠금을 계속 잡으면 다른 프로그램이 건너뛰어도 울리지 않는다
+    interval: 30s
+    input_series:
+      # worker 1이 30초마다 잠금을 잡는다. 잡은 횟수가 30초마다 1씩 는다.
+      - series: 'shedlock_lock_acquired_total{job="server", instance="host:9081", lock_name="dubbing-stuck-job-check"}'
+        values: '0+1x40'
+      # worker 2는 계속 건너뛴다. 잡은 횟수가 0에서 늘지 않는다. 이것은 정상이다.
+      - series: 'shedlock_lock_acquired_total{job="server", instance="host:9082", lock_name="dubbing-stuck-job-check"}'
+        values: '0x40'
+      # 하루에 한 번 도는 작업은 낮에는 늘지 않는다. 이 규칙은 그 잠금을 보지 않는다.
+      - series: 'shedlock_lock_acquired_total{job="server", instance="host:9081", lock_name="outbox-cleanup"}'
+        values: '0x40'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: LockedJobNotRunning
+        exp_alerts: []
+      - eval_time: 20m
+        alertname: LockedJobNotRunning
+        exp_alerts: []
+
+  - name: 어느 프로그램도 잠금을 잡지 못하면 울린다
+    interval: 30s
+    input_series:
+      # 5분까지는 worker 1이 잡는다. 그 뒤로는 아무도 잡지 못한다 (예: 잠금이 풀리지 않는다).
+      - series: 'shedlock_lock_acquired_total{job="server", instance="host:9081", lock_name="dubbing-stuck-job-check"}'
+        values: '0+1x10 10x30'
+      - series: 'shedlock_lock_acquired_total{job="server", instance="host:9082", lock_name="dubbing-stuck-job-check"}'
+        values: '0x40'
+    alert_rule_test:
+      # 9분: 최근 5분 안에 아직 잡은 기록이 있다
+      - eval_time: 9m
+        alertname: LockedJobNotRunning
+        exp_alerts: []
+      # 11분: 최근 5분 동안 늘어난 양이 0이다. 아직 2분이 이어지지 않았다 (대기)
+      - eval_time: 11m
+        alertname: LockedJobNotRunning
+        exp_alerts: []
+      # 12분: 울린다
+      - eval_time: 12m
+        alertname: LockedJobNotRunning
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              lock_name: dubbing-stuck-job-check
+            exp_annotations:
+              summary: "dubbing-stuck-job-check: 주기 작업을 아무도 실행하지 않는다"
+              description: "5분 넘게 어느 프로그램도 이 잠금을 잡지 못했다. shedlock 테이블의 lock_until을 확인한다."
+
+  - name: 프로그램이 모두 내려가면 잠금 경보는 울리지 않고 ServerDown이 울린다
+    interval: 30s
+    input_series:
+      - series: 'up{job="server", instance="host:9081", program="worker"}'
+        values: '1x10 0x30'
+      # 내려간 뒤로는 값이 없다
+      - series: 'shedlock_lock_acquired_total{job="server", instance="host:9081", program="worker", lock_name="dubbing-stuck-job-check"}'
+        values: '0+1x10 _x30'
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: LockedJobNotRunning
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: ServerDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: server
+              instance: host:9081
+              program: worker
+            exp_annotations:
+              summary: "서버의 지표를 읽을 수 없다"
+              description: "Prometheus가 host:9081의 지표를 1분 넘게 읽지 못했다."

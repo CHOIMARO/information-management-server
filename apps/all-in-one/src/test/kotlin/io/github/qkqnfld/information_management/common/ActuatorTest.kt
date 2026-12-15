@@ -159,6 +159,18 @@ class ActuatorTest {
             }
         }
 
+        // 주기 작업의 잠금. 경보 규칙 LockedJobNotRunning이 shedlock_lock_acquired_total과 lock_name 라벨에 기댄다.
+        // 횟수를 세는 지표에는 _total이 붙는다. 태그 이름의 점(lock.name)도 밑줄이 된다.
+        // 이 테스트는 주기 작업을 실행하지 않는다. 그래서 이 줄들은 지표를 미리 만들어 두었다는 뜻이기도 하다.
+        for (lock in listOf("dubbing-stuck-job-check", "refresh-token-cleanup", "outbox-cleanup")) {
+            for (metric in listOf("shedlock_lock_attempts_total", "shedlock_lock_acquired_total", "shedlock_lock_not_acquired_total")) {
+                assertTrue(
+                    lines.any { it.startsWith("$metric{") && it.contains("lock_name=\"$lock\"") },
+                    "$metric{lock_name=\"$lock\"} 줄이 없다",
+                )
+            }
+        }
+
         // 공개 포트에는 없다
         assertEquals(401, get(serverPort, "/actuator/prometheus").statusCode())
     }

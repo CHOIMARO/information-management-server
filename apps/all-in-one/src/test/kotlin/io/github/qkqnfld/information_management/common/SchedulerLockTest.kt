@@ -1,32 +1,36 @@
 package io.github.qkqnfld.information_management.common
 
+import io.github.qkqnfld.information_management.common.config.SchedulerLockConfig
 import io.github.qkqnfld.information_management.common.messaging.MessagePublisher
 import io.github.qkqnfld.information_management.common.messaging.OutboxCleanupScheduler
-import io.github.qkqnfld.information_management.common.messaging.OutboxRelayScheduler
-import io.github.qkqnfld.information_management.common.monitoring.BacklogMetrics
 import io.github.qkqnfld.information_management.dubbing.application.DubbingStuckJobScheduler
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingJobRepository
 import io.github.qkqnfld.information_management.dubbing.infrastructure.DubbingQueueConfig
 import io.github.qkqnfld.information_management.member.application.RefreshTokenCleanupScheduler
-import io.github.qkqnfld.information_management.member.application.WithdrawalTaskWorker
 import io.github.qkqnfld.information_management.member.domain.RefreshToken
 import io.github.qkqnfld.information_management.member.infrastructure.RefreshTokenRepository
 import io.github.qkqnfld.information_management.support.TestMembers
+import io.micrometer.core.instrument.MeterRegistry
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.mockito.kotlin.times
 import org.mockito.kotlin.verify
+import org.springframework.aop.support.AopUtils
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
+import org.springframework.context.ApplicationContext
+import org.springframework.core.annotation.AnnotatedElementUtils
 import org.springframework.jdbc.core.JdbcTemplate
+import org.springframework.scheduling.annotation.Scheduled
+import org.springframework.stereotype.Component
 import org.springframework.test.context.bean.override.mockito.MockitoBean
+import java.lang.reflect.Method
 import java.sql.Timestamp
 import java.time.LocalDateTime
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
-import kotlin.reflect.KClass
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -66,6 +70,12 @@ class SchedulerLockTest {
 
     @Autowired
     private lateinit var jdbcTemplate: JdbcTemplate
+
+    @Autowired
+    private lateinit var meterRegistry: MeterRegistry
+
+    @Autowired
+    private lateinit var applicationContext: ApplicationContext
 
     /** 점검이 보낸 메시지의 수를 센다. 브로커로 실제로 보내지 않는다. */
     @MockitoBean
@@ -151,16 +161,47 @@ class SchedulerLockTest {
     }
 
     @Test
-    fun `한 번만 하면 되는 주기 작업에만 잠금이 걸려 있다`() {
-        assertEquals("refresh-token-cleanup", lockNameOf(RefreshTokenCleanupScheduler::class, "deleteExpiredTokens"))
-        assertEquals("outbox-cleanup", lockNameOf(OutboxCleanupScheduler::class, "deleteOldPublishedMessages"))
-        assertEquals("dubbing-stuck-job-check", lockNameOf(DubbingStuckJobScheduler::class, "republishStuckJobs"))
+    fun `모든 주기 작업의 종류가 정해져 있고 한 번만 하면 되는 작업에만 잠금이 걸려 있다`() {
+        // 주기 작업마다 잠금의 이름을 적는다. 잠금을 걸지 않는 작업은 null이다.
+        // @Scheduled 메서드를 추가하면 이 테스트가 실패한다. 그 작업의 종류를 정하고 여기에 추가한다.
+        val expected = mapOf(
+            // 한 번만 하면 되는 일
+            "DubbingStuckJobScheduler.republishStuckJobs" to "dubbing-stuck-job-check",
+            "RefreshTokenCleanupScheduler.deleteExpiredTokens" to "refresh-token-cleanup",
+            "OutboxCleanupScheduler.deleteOldPublishedMessages" to "outbox-cleanup",
+            // 나눠서 하는 일: 프로그램을 늘리면 처리량이 늘어야 한다. 잠금을 걸면 한 프로그램만 일한다
+            "WithdrawalTaskWorker.processNext" to null,
+            "OutboxRelayScheduler.relayPending" to null,
+            // 프로그램마다 해야 하는 일: 센 값이 그 프로그램의 메모리에 있다. 잠금을 걸면 다른 프로그램의 지표가 NaN이 된다
+            "BacklogMetrics.sample" to null,
+        )
+        assertEquals(expected, scheduledMethods().mapValues { lockNameOf(it.value) })
+    }
 
-        // 나눠서 하는 일: 프로그램을 늘리면 처리량이 늘어야 한다. 잠금을 걸면 한 프로그램만 일한다
-        assertNull(lockNameOf(WithdrawalTaskWorker::class, "processNext"))
-        assertNull(lockNameOf(OutboxRelayScheduler::class, "relayPending"))
-        // 프로그램마다 해야 하는 일: 센 값이 그 프로그램의 메모리에 있다. 잠금을 걸면 다른 프로그램의 지표가 NaN이 된다
-        assertNull(lockNameOf(BacklogMetrics::class, "sample"))
+    @Test
+    fun `잠금을 잡은 횟수와 잡지 못한 횟수를 지표로 낸다`() {
+        val before = lockCounts("refresh-token-cleanup")
+
+        refreshTokenCleanupScheduler.deleteExpiredTokens() // 잠금을 잡고 실행한다
+        refreshTokenCleanupScheduler.deleteExpiredTokens() // 최소 시간이 남아 있어서 건너뛴다
+
+        val after = lockCounts("refresh-token-cleanup")
+        assertEquals(2.0, after.getValue("attempts") - before.getValue("attempts"), "시도한 횟수")
+        assertEquals(1.0, after.getValue("acquired") - before.getValue("acquired"), "잡은 횟수")
+        assertEquals(1.0, after.getValue("not.acquired") - before.getValue("not.acquired"), "잡지 못한 횟수")
+    }
+
+    @Test
+    fun `잠금의 이름마다 지표가 미리 만들어져 있다`() {
+        // 지표를 미리 만드는 목록(SchedulerLockConfig.LOCK_NAMES)에서 잠금이 빠지면 여기서 실패한다
+        val declared = scheduledMethods().values.mapNotNull { lockNameOf(it) }.toSet()
+        assertEquals(declared, SchedulerLockConfig.LOCK_NAMES.toSet())
+
+        for (name in SchedulerLockConfig.LOCK_NAMES) {
+            for (meter in listOf("shedlock.lock.attempts", "shedlock.lock.acquired", "shedlock.lock.not.acquired")) {
+                assertNotNull(meterRegistry.find(meter).tag("lock.name", name).counter(), "$meter{lock.name=$name} 지표가 없다")
+            }
+        }
     }
 
     private fun expiredToken() = RefreshToken(
@@ -199,13 +240,35 @@ class SchedulerLockTest {
     }
 
     /**
+     * 이 프로젝트의 모든 주기 작업. 키는 "클래스.메서드"다.
+     * 빈에서 직접 찾는다. 손으로 적은 목록은 새 주기 작업을 놓친다.
+     * AopUtils.getTargetClass: 잠금이 걸린 빈은 프록시다. 어노테이션은 원래 클래스에 있다.
+     */
+    private fun scheduledMethods(): Map<String, Method> =
+        applicationContext.getBeansWithAnnotation(Component::class.java).values
+            .map { AopUtils.getTargetClass(it) }
+            .filter { it.name.startsWith("io.github.qkqnfld.information_management.") }
+            .flatMap { type ->
+                type.declaredMethods
+                    .filter { AnnotatedElementUtils.hasAnnotation(it, Scheduled::class.java) }
+                    .map { "${type.simpleName}.${it.name}" to it }
+            }
+            .toMap()
+
+    /**
      * 메서드에 붙은 @SchedulerLock의 이름. 붙어 있지 않으면 null.
      * 어노테이션을 이름으로 찾는다. ShedLock은 :worker만 쓰는 라이브러리라서 이 모듈의 코드에서는 그 클래스가 보이지 않는다.
      */
-    private fun lockNameOf(type: KClass<*>, method: String): String? {
-        val annotation = type.java.getMethod(method).annotations
+    private fun lockNameOf(method: Method): String? {
+        val annotation = method.annotations
             .firstOrNull { it.annotationClass.qualifiedName == "net.javacrumbs.shedlock.spring.annotation.SchedulerLock" }
             ?: return null
         return annotation.annotationClass.java.getMethod("name").invoke(annotation) as String
     }
+
+    /** 이 프로그램이 센 잠금의 횟수: 시도(attempts), 잡음(acquired), 잡지 못함(not.acquired). */
+    private fun lockCounts(name: String): Map<String, Double> =
+        listOf("attempts", "acquired", "not.acquired").associateWith {
+            meterRegistry.counter("shedlock.lock.$it", "lock.name", name).count()
+        }
 }

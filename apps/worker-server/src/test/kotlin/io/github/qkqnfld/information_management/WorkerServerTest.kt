@@ -138,6 +138,15 @@ class WorkerServerTest {
         val names = JdbcTemplate(applicationContext.getBean(DataSource::class.java))
             .queryForList("select name from shedlock order by name", String::class.java)
         assertEquals(listOf("dubbing-stuck-job-check", "outbox-cleanup", "refresh-token-cleanup"), names)
+
+        // 잠금을 잡은 횟수가 이 프로그램의 지표로 나온다 (건너뛴 실행도 실행 기록에는 SUCCESS라서 이 값으로 구분한다)
+        val metrics = get(managementPort, "/actuator/prometheus").body().lines()
+        for (name in names) {
+            assertTrue(
+                metrics.any { it.startsWith("shedlock_lock_acquired_total{") && it.contains("lock_name=\"$name\"") && it.trim().endsWith(" 1.0") },
+                "shedlock_lock_acquired_total{lock_name=\"$name\"} 1.0 줄이 없다",
+            )
+        }
     }
 
     @Test

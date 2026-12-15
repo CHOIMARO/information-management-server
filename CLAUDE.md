@@ -65,6 +65,9 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   한 번만 하면 되는 일에만 `@SchedulerLock`을 붙인다: dubbing-stuck-job-check(최대 2분, 최소 25초), refresh-token-cleanup·outbox-cleanup(최대 1시간, 최소 5분).
   잠금은 shedlock 테이블의 행이다 (V9). 잡은 프로그램만 실행하고 나머지는 그 회차를 건너뛴다 (기다리지 않는다). 건너뛴 실행도 Actuator의 실행 기록에는 SUCCESS다.
   누가 실행했는지는 shedlock 테이블의 locked_by(호스트 이름), locked_at으로 본다. 그 테이블의 시각은 UTC다 (usingDbTime: DB의 시계).
+  잠금의 지표(shedlock-micrometer, 태그 lock.name): shedlock.lock.attempts(시도), shedlock.lock.acquired(잡음 = 이 프로그램이 실행함),
+  shedlock.lock.not.acquired(잡지 못함 = 건너뜀), shedlock.execution.duration, shedlock.execution.active. 프로그램마다 따로 센다.
+  지표는 시작할 때 0으로 만들어 둔다 (SchedulerLockConfig.LOCK_NAMES). `@SchedulerLock`을 새로 붙이면 그 이름을 이 목록에도 추가한다.
   최대 시간(lockAtMostFor)은 프로그램이 멈췄을 때 잠금이 풀리는 시간이다. 실제 실행 시간보다 훨씬 길게 잡는다.
   최소 시간(lockAtLeastFor)은 작업이 금방 끝나도 잠금을 쥐는 시간이다. cron 작업은 프로그램 사이의 시계 차이를 덮으면 된다.
   간격으로 도는 작업(fixedDelay)은 프로그램마다 박자가 어긋나 있어서, 최소 시간을 주기보다 조금 짧게 잡아야 "주기마다 한 번"이 된다. 주기를 바꾸면 최소 시간도 바꾼다.
@@ -88,9 +91,11 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   목록에 있는데 읽히지 않으면 ServerDown이 울린다. 그래서 all-in-one에는 prometheus.yml(기본)을 쓴다.
   밀린 일의 지표는 두 프로그램이 모두 낸다. worker가 내려가도 api가 센 값으로 BacklogStalled가 울린다.
   경보 규칙은 `monitoring/prometheus/alerts.yml`: ServerDown(지표를 1분 넘게 읽지 못함), BacklogStalled(기다린 시간 10분 초과가 1분 이어짐. 모든 큐),
-  BacklogUnknown(값이 2분 넘게 NaN). 알림은 보내지 않는다 (Alertmanager 없음). 규칙을 고치면 규칙 테스트를 돌린다:
+  BacklogUnknown(값이 2분 넘게 NaN), LockedJobNotRunning(더빙 점검의 잠금을 5분 동안 아무도 잡지 못한 상태가 2분 이어짐.
+  하루에 한 번 도는 작업에는 이 규칙이 없다). 알림은 보내지 않는다 (Alertmanager 없음). 규칙을 고치면 규칙 테스트를 돌린다:
   `docker run --rm -v "$PWD/monitoring/prometheus:/etc/prometheus:ro" --entrypoint promtool prom/prometheus:v3 test rules /etc/prometheus/alerts.test.yml`
-  경보 규칙은 지표의 Prometheus 이름(backlog_size, backlog_oldest_age_seconds)과 queue 라벨에 기댄다. 그 이름은 `ActuatorTest`가 고정한다.
+  경보 규칙은 지표의 Prometheus 이름(backlog_size, backlog_oldest_age_seconds, shedlock_lock_acquired_total)과
+  라벨(queue, lock_name)에 기댄다. 그 이름은 `ActuatorTest`가 고정한다.
   Grafana(13.4)는 로그인을 꺼서 보기만 한다. 데이터 소스와 대시보드는 `monitoring/grafana/`의 파일이 기준이다 (30초마다 다시 읽는다).
   NaN은 Grafana에서 빈 값으로 온다. 대시보드는 그것을 "모름"으로 표시한다.
 - 메모/태그는 소유자(Memo.memberId, id 참조) 기반: 모든 조회/수정/삭제는 로그인 회원 범위로 한정되고,
@@ -253,7 +258,8 @@ memo/
   (그 프로그램의 주기 작업의 수와 같게 둔다. 지금 all-in-one 6, worker-server 6, api-server 1).
   올리지 않으면 주기 작업이 스레드를 두고 서로를 기다린다. 주기 작업의 목록은 `ActuatorTest`, `WorkerServerTest`, `ApiServerTest`가 고정한다.
 - `@Scheduled` 메서드를 추가할 때 그 작업의 종류를 먼저 정한다: 나눠서 하는 일(skip locked), 프로그램마다 해야 하는 일(장치 없음), 한 번만 하면 되는 일(`@SchedulerLock`).
-  잠금을 붙이거나 붙이지 않기로 했으면 `SchedulerLockTest`의 목록에 그 메서드를 추가한다.
+  정한 뒤에 `SchedulerLockTest`의 목록에 그 메서드를 추가한다 (추가하지 않으면 그 테스트가 실패한다).
+  잠금을 붙였으면 그 이름을 `SchedulerLockConfig.LOCK_NAMES`에도 추가한다.
 - 서버 검증 시 사용자가 IntelliJ에서 8080으로 서버를 띄워둔 경우가 많다. Claude가 검증용 서버를 띄울 때는 `JWT_SECRET=$(openssl rand -base64 48) ./gradlew :apps:all-in-one:bootRun --args='--server.port=8081 --management.server.port=9081'`(compose의 db가 떠 있어야 함) 또는 `JWT_SECRET=$(openssl rand -base64 48) APP_PORT=8082 APP_MANAGEMENT_PORT=9082 WORKER_MANAGEMENT_PORT=9083 docker compose up -d`를 사용하고, 검증 후 반드시 종료한다. 관리 포트도 바꿔야 한다 (사용자의 서버가 9080을 쓰고 있으면 검증용 서버가 시작하지 못한다).
 - API 수동 테스트 요청 모음: 프로젝트 루트 `memos.http`
 - 앱(CMP: Android·iOS) 연동 가이드: `docs/app-api-guide.md`(동작 규칙) + `docs/openapi.json`(형식). API를 바꾸면 둘 다 갱신한다.
