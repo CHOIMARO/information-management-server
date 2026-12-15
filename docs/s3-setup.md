@@ -121,7 +121,7 @@ EC2 안에서는 별도 키 설정 없이 SDK가 역할 권한을 사용한다.
 `aws s3 ls s3://<버킷 이름>`은 `AccessDenied`가 나는 것이 정상이다. 정책이 목록 보기(`s3:ListBucket`)를 허용하지 않기 때문이다.
 
 - 주의: 액세스 키를 저장소에 커밋하지 않는다. 키가 새면 즉시 IAM 콘솔에서 비활성화한다.
-- `docker compose up`으로 앱 컨테이너를 띄우면 `~/.aws`가 컨테이너에 읽기 전용으로 연결된다 (`compose.yaml` 참고).
+- `docker compose up`으로 서버 컨테이너(api, worker)를 띄우면 `~/.aws`가 두 컨테이너에 읽기 전용으로 연결된다 (`compose.yaml` 참고).
 
 ## 6. 동작 확인
 

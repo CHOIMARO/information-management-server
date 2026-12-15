@@ -125,3 +125,41 @@ tests:
             exp_annotations:
               summary: "서버의 지표를 읽을 수 없다"
               description: "Prometheus가 a:9080의 지표를 1분 넘게 읽지 못했다."
+
+  - name: 작업 프로그램이 내려가도 요청을 받는 프로그램이 센 값으로 밀림 경보가 울린다
+    interval: 15s
+    input_series:
+      # 프로그램 둘로 띄웠다 (prometheus.split.yml). 처음 1분은 둘 다 읽힌다. 그 뒤로 worker가 내려간다.
+      - series: 'up{job="server", instance="host:9080", program="api"}'
+        values: '1x60'
+      - series: 'up{job="server", instance="host:9081", program="worker"}'
+        values: '1x4 0x56'
+      # api는 계속 센다. 더빙 작업을 받아 갈 프로그램이 없으므로 기다린 시간이 15초마다 15초씩 자란다.
+      - series: 'backlog_oldest_age_seconds{job="server", instance="host:9080", program="api", queue="dubbing-jobs"}'
+        values: '0x4 15+15x56'
+      # worker가 내던 값은 내려간 뒤로 없다. '_'는 "값이 없다"는 표기다.
+      - series: 'backlog_oldest_age_seconds{job="server", instance="host:9081", program="worker", queue="dubbing-jobs"}'
+        values: '0x4 _x56'
+    alert_rule_test:
+      # 3분: 내려간 프로그램을 알려 준다 (program 라벨)
+      - eval_time: 3m
+        alertname: ServerDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: server
+              instance: host:9081
+              program: worker
+            exp_annotations:
+              summary: "서버의 지표를 읽을 수 없다"
+              description: "Prometheus가 host:9081의 지표를 1분 넘게 읽지 못했다."
+      # 13분: 기다린 시간이 10분을 넘은 지 1분이 지났다. api가 센 값으로 울린다
+      - eval_time: 13m
+        alertname: BacklogStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              queue: dubbing-jobs
+            exp_annotations:
+              summary: "dubbing-jobs: 일이 밀리고 있다"
+              description: "가장 오래 기다린 일이 12m 0s 동안 끝나지 않았다."

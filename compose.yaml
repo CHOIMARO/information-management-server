@@ -1,10 +1,56 @@
-# 실무형 로컬 스택: 앱 + PostgreSQL + RabbitMQ를 한 번에 띄운다.
+# 실무형 로컬 스택: 서버(프로그램 둘: api, worker) + PostgreSQL + RabbitMQ를 한 번에 띄운다.
 #   전체 실행:     docker compose up -d --build
-#   DB만 실행:     docker compose up -d db         (IntelliJ에서 앱을 직접 돌릴 때)
-#   브로커만 실행: docker compose up -d rabbitmq   (IntelliJ에서 앱을 직접 돌릴 때. 더빙 작업을 처리하는 데 필요하다)
+#   DB만 실행:     docker compose up -d db         (IntelliJ에서 서버를 직접 돌릴 때)
+#   브로커만 실행: docker compose up -d rabbitmq   (IntelliJ에서 서버를 직접 돌릴 때. 더빙 작업을 처리하는 데 필요하다)
 #   감시 도구 실행: docker compose up -d prometheus grafana   (지표를 모으고 그래프와 경보를 본다. 아래 prometheus 참고)
 #   중지:          docker compose down             (DB 데이터는 volume에 남는다. 브로커의 큐와 메시지는 사라진다)
 #   데이터 초기화: docker compose down -v
+
+# 두 프로그램(api, worker)이 함께 쓰는 설정. 서비스가 아니다.
+#   x- 로 시작하는 키 : compose가 서비스로 보지 않는다. 다른 곳에서 가져다 쓸 내용을 둔다.
+#   &server           : 이 내용에 이름을 붙인다 (YAML 앵커).
+#   <<: *server       : 그 이름의 내용을 그 자리에 펼친다 (아래 api와 worker).
+# 두 프로그램은 :core를 함께 담는다. 그래서 같은 DB, 같은 브로커, 같은 키가 필요하다.
+# 예: worker는 토큰을 발급하지 않지만 JWT_SECRET이 없으면 시작하지 않는다 (:core의 Bean이 요구한다).
+x-server: &server
+  environment:
+    # 관리 포트가 컨테이너 밖에서 온 접속을 받게 한다. 기본값(127.0.0.1)은 컨테이너 자신의 접속만 받는다.
+    # 그 값으로는 서비스의 ports로 내보내도 접속할 수 없다. 호스트 쪽은 서비스의 ports가 127.0.0.1로 제한한다.
+    MANAGEMENT_SERVER_ADDRESS: 0.0.0.0
+    # 컨테이너 안에서 db는 localhost가 아니라 서비스 이름(db)으로 접근한다 (compose 내부 DNS)
+    SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/memodb
+    # 브로커도 서비스 이름(rabbitmq)으로 접근한다. 이 값이 없으면 서버는 localhost(그 컨테이너 자신)로 접속을 시도한다.
+    # 포트와 계정은 core-defaults.properties의 기본값을 쓴다. 그 값은 아래 rabbitmq 서비스의 값과 같다.
+    SPRING_RABBITMQ_HOST: rabbitmq
+    TZ: Asia/Seoul
+    # JWT 서명 키: 필수. 없으면 서버가 시작하지 않는다. 예: JWT_SECRET=$(openssl rand -base64 48) docker compose up -d
+    # ':?'(없으면 오류) 대신 빈 값을 넘긴다. ':?'는 'docker compose up -d db'까지 막기 때문이다.
+    JWT_SECRET: ${JWT_SECRET:-}
+    # 더빙: 호스트 셸의 환경변수를 그대로 넘긴다 (없으면 빈 값 → 더빙만 동작하지 않음)
+    TYPECAST_API_KEY: ${TYPECAST_API_KEY:-}
+    AWS_S3_BUCKET: ${AWS_S3_BUCKET:-}
+    AWS_REGION: ${AWS_REGION:-ap-northeast-2}
+    # SNS 로그인과 탈퇴: 없으면 그 SNS 로그인만 거절된다 (core-defaults.properties 참고)
+    KAKAO_APP_ID: ${KAKAO_APP_ID:-}
+    KAKAO_ADMIN_KEY: ${KAKAO_ADMIN_KEY:-}
+    GOOGLE_CLIENT_IDS: ${GOOGLE_CLIENT_IDS:-}
+    APPLE_CLIENT_IDS: ${APPLE_CLIENT_IDS:-}
+    APPLE_TEAM_ID: ${APPLE_TEAM_ID:-}
+    APPLE_KEY_ID: ${APPLE_KEY_ID:-}
+    APPLE_PRIVATE_KEY: ${APPLE_PRIVATE_KEY:-}
+    TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-}
+  volumes:
+    # 로컬 AWS 자격 증명(aws configure 결과)을 읽기 전용으로 빌려준다. 운영(EC2)은 IAM 역할을 쓴다.
+    - ${HOME}/.aws:/home/appuser/.aws:ro
+  depends_on:
+    db:
+      # DB가 "떠 있음"이 아니라 "접속 가능함"(healthcheck 통과)일 때까지 서버의 시작을 미룬다
+      condition: service_healthy
+    rabbitmq:
+      # 브로커가 접속을 받을 수 있을 때까지 서버의 시작을 미룬다.
+      # 브로커 없이도 서버는 시작한다. 하지만 브로커가 뜰 때까지 리스너와 전달자가 접속에 실패한다.
+      condition: service_healthy
+
 services:
   db:
     image: postgres:17
@@ -32,15 +78,15 @@ services:
     # management 이미지는 관리 화면을 포함한다. 큐에 쌓인 메시지를 눈으로 확인할 수 있다.
     image: rabbitmq:4-management
     container_name: memo-rabbitmq
-    # profile을 붙이지 않는다. 앱이 더빙 작업을 처리하려면 이 브로커가 필요하다.
+    # profile을 붙이지 않는다. 서버가 더빙 작업을 처리하려면 이 브로커가 필요하다.
     # 그래서 'docker compose up -d --build'가 이 브로커도 함께 띄운다. 'docker compose up -d db'는 DB만 띄운다.
     ports:
-      # 앱이 접속하는 포트 (AMQP)
+      # 서버가 접속하는 포트 (AMQP)
       - "5672:5672"
       # 관리 화면과 관리 API
       - "15672:15672"
     environment:
-      # 로컬 개발용 계정. application.properties의 spring.rabbitmq 값과 같아야 한다.
+      # 로컬 개발용 계정. core-defaults.properties의 spring.rabbitmq 값과 같아야 한다.
       RABBITMQ_DEFAULT_USER: memo
       RABBITMQ_DEFAULT_PASS: memo1234
     # volume을 두지 않는다. 실습용이라 컨테이너를 지우면 큐와 메시지도 함께 사라진다.
@@ -50,52 +96,38 @@ services:
       timeout: 5s
       retries: 12
 
-  app:
-    build: .
-    container_name: memo-app
+  # ===== 서버: 프로그램 둘로 띄운다. 같은 Dockerfile을 쓰고, 담는 실행 모듈만 다르다 =====
+  #   api    : 요청을 받는다 (apps/api-server).
+  #   worker : 백그라운드 일을 한다 (apps/worker-server). 더빙 합성, 탈퇴 후처리, 보낼 편지함의 주기 전달, 정리 배치.
+  # 두 프로그램은 서로를 부르지 않는다. DB의 행과 브로커의 메시지로만 이어진다.
+  # 그래서 한쪽만 다시 만들어 띄울 수 있다. 예: docker compose up -d --build worker
+  # 한 프로그램으로 띄울 때는 compose 대신 Gradle을 쓴다: ./gradlew :apps:all-in-one:bootRun
+  api:
+    <<: *server
+    build:
+      context: .
+      args:
+        # 이미지에 담을 실행 모듈 (Dockerfile의 ARG APP)
+        APP: api-server
+    container_name: memo-api
     ports:
       # APP_PORT 환경변수로 호스트 포트를 바꿀 수 있다 (기본 8080). 예: APP_PORT=8082 docker compose up
       - "${APP_PORT:-8080}:8080"
       # 관리 포트(운영 정보, Actuator). 127.0.0.1을 붙여서 이 컴퓨터 안에서 온 접속만 받는다.
       # APP_MANAGEMENT_PORT 환경변수로 호스트 포트를 바꿀 수 있다 (기본 9080).
       - "127.0.0.1:${APP_MANAGEMENT_PORT:-9080}:9080"
-    environment:
-      # 관리 포트가 컨테이너 밖에서 온 접속을 받게 한다. 기본값(127.0.0.1)은 컨테이너 자신의 접속만 받는다.
-      # 그 값으로는 위의 ports로 내보내도 접속할 수 없다. 호스트 쪽은 위의 ports가 127.0.0.1로 제한한다.
-      MANAGEMENT_SERVER_ADDRESS: 0.0.0.0
-      # 컨테이너 안에서 db는 localhost가 아니라 서비스 이름(db)으로 접근한다 (compose 내부 DNS)
-      SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/memodb
-      # 브로커도 서비스 이름(rabbitmq)으로 접근한다. 이 값이 없으면 앱은 localhost(앱 컨테이너 자신)로 접속을 시도한다.
-      # 포트와 계정은 application.properties의 기본값을 쓴다. 그 값은 위 rabbitmq 서비스의 값과 같다.
-      SPRING_RABBITMQ_HOST: rabbitmq
-      TZ: Asia/Seoul
-      # JWT 서명 키: 필수. 없으면 앱이 시작하지 않는다. 예: JWT_SECRET=$(openssl rand -base64 48) docker compose up -d
-      # ':?'(없으면 오류) 대신 빈 값을 넘긴다. ':?'는 'docker compose up -d db'까지 막기 때문이다.
-      JWT_SECRET: ${JWT_SECRET:-}
-      # 더빙: 호스트 셸의 환경변수를 그대로 넘긴다 (없으면 빈 값 → 더빙만 동작하지 않음)
-      TYPECAST_API_KEY: ${TYPECAST_API_KEY:-}
-      AWS_S3_BUCKET: ${AWS_S3_BUCKET:-}
-      AWS_REGION: ${AWS_REGION:-ap-northeast-2}
-      # SNS 로그인과 탈퇴: 없으면 그 SNS 로그인만 거절된다 (application.properties 참고)
-      KAKAO_APP_ID: ${KAKAO_APP_ID:-}
-      KAKAO_ADMIN_KEY: ${KAKAO_ADMIN_KEY:-}
-      GOOGLE_CLIENT_IDS: ${GOOGLE_CLIENT_IDS:-}
-      APPLE_CLIENT_IDS: ${APPLE_CLIENT_IDS:-}
-      APPLE_TEAM_ID: ${APPLE_TEAM_ID:-}
-      APPLE_KEY_ID: ${APPLE_KEY_ID:-}
-      APPLE_PRIVATE_KEY: ${APPLE_PRIVATE_KEY:-}
-      TOKEN_ENCRYPTION_KEY: ${TOKEN_ENCRYPTION_KEY:-}
-    volumes:
-      # 로컬 AWS 자격 증명(aws configure 결과)을 읽기 전용으로 빌려준다. 운영(EC2)은 IAM 역할을 쓴다.
-      - ${HOME}/.aws:/home/appuser/.aws:ro
-    depends_on:
-      db:
-        # DB가 "떠 있음"이 아니라 "접속 가능함"(healthcheck 통과)일 때까지 앱 시작을 미룬다
-        condition: service_healthy
-      rabbitmq:
-        # 브로커가 접속을 받을 수 있을 때까지 앱 시작을 미룬다.
-        # 브로커 없이도 앱은 시작한다. 하지만 브로커가 뜰 때까지 리스너와 전달자가 접속에 실패한다.
-        condition: service_healthy
+
+  worker:
+    <<: *server
+    build:
+      context: .
+      args:
+        APP: worker-server
+    container_name: memo-worker
+    ports:
+      # 관리 포트만 내보낸다. 공개 포트(8080)는 내보내지 않는다. 이 프로그램은 요청을 받지 않는다.
+      # 호스트 포트는 api의 관리 포트(9080)와 겹치지 않게 9081을 쓴다. WORKER_MANAGEMENT_PORT 환경변수로 바꿀 수 있다.
+      - "127.0.0.1:${WORKER_MANAGEMENT_PORT:-9081}:9080"
 
   # ===== 감시 도구 (로컬 개발용): 지표를 모으고, 경보를 판단하고, 그래프로 보여 준다 =====
   #   실행: docker compose up -d prometheus grafana
@@ -114,8 +146,18 @@ services:
     profiles: ["monitoring"]
     ports:
       - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    command:
+      # 읽을 설정 파일을 고른다. 떠 있어야 하는 서버의 목록이 설정 파일에 있기 때문이다.
+      #   prometheus.yml       (기본) 서버 하나(9080)를 읽는다. IntelliJ나 Gradle로 띄운 all-in-one에 쓴다.
+      #   prometheus.split.yml 서버 둘(api 9080, worker 9081)을 읽는다. 이 파일의 api와 worker를 띄웠을 때 쓴다:
+      #                        PROMETHEUS_CONFIG=prometheus.split.yml docker compose up -d prometheus grafana
+      # 나눈 이유: Prometheus는 "띄우지 않은 서버"와 "내려간 서버"를 구분하지 못한다.
+      # 목록에 있는데 읽히지 않으면 ServerDown 경보가 울린다. 그래서 목록을 띄운 방식에 맞춘다.
+      - --config.file=/etc/prometheus/${PROMETHEUS_CONFIG:-prometheus.yml}
+      # 값을 쌓는 곳. command를 적으면 이미지의 기본 인자가 모두 사라진다. 그래서 이 값도 다시 적는다 (이미지의 기본값과 같다).
+      - --storage.tsdb.path=/prometheus
     volumes:
-      # 설정 파일을 읽기 전용으로 넣는다 (prometheus.yml, alerts.yml)
+      # 설정 파일을 읽기 전용으로 넣는다 (prometheus.yml, prometheus.split.yml, alerts.yml)
       - ./monitoring/prometheus:/etc/prometheus:ro
     # volume을 두지 않는다. 실습용이라 컨테이너를 지우면 모은 값도 함께 사라진다.
 

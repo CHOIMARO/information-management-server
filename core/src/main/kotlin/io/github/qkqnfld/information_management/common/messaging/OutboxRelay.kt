@@ -4,7 +4,6 @@ import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.core.task.TaskExecutor
-import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 import org.springframework.transaction.event.TransactionPhase
 import org.springframework.transaction.event.TransactionalEventListener
@@ -16,6 +15,8 @@ import org.springframework.transaction.event.TransactionalEventListener
  * - 커밋 직후(onMessageAdded): 메시지를 저장한 트랜잭션이 커밋되면 바로 보낸다. 평소에는 이 길로 나간다.
  * - 주기 실행(relay): 바로 보내지 못한 메시지를 다시 보낸다.
  *   브로커가 꺼져 있었거나, 커밋 직후에 서버가 멈췄거나, 브로커가 그 메시지를 큐에 넣지 못한 경우다.
+ *   주기마다 relay를 부르는 것은 OutboxRelayScheduler(:worker 모듈)다.
+ *   그래서 주기 실행은 작업 쪽을 담은 프로그램에서만 돈다. 요청만 받는 프로그램은 커밋 직후 전달만 한다.
  *
  * 서버가 여러 대여도 같은 메시지를 함께 보내지 않는다. 메시지를 읽을 때 행을 잠근다 (for update skip locked).
  *
@@ -34,13 +35,9 @@ class OutboxRelay(
 
     /**
      * 보낼 때가 된 메시지를 모두 보낸다.
-     * fixedDelay: 이전 실행이 끝난 뒤 지정한 시간(기본 10초)이 지나면 다시 실행한다.
-     * 테스트는 initial-delay를 길게 잡아 자동 실행을 막고, 필요할 때 이 메서드를 직접 부른다.
+     * 부르는 곳은 둘이다: 커밋 직후 전달(onMessageAdded)과 주기 실행(OutboxRelayScheduler).
+     * 테스트는 자동 실행을 막고, 필요할 때 이 메서드를 직접 부른다.
      */
-    @Scheduled(
-        fixedDelayString = "\${outbox.relay.fixed-delay-ms:10000}",
-        initialDelayString = "\${outbox.relay.initial-delay-ms:5000}",
-    )
     fun relay() {
         try {
             // 한 묶음을 가득 채웠으면 메시지가 더 남았을 수 있다. 남은 것이 없을 때까지 반복한다.

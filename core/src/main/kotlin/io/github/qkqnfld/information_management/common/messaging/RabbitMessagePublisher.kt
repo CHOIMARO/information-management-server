@@ -11,7 +11,7 @@ import java.util.concurrent.TimeoutException
 
 /**
  * RabbitMQ로 메시지를 보낸다 (메시지 큐 실습).
- * RabbitTemplate은 Spring Boot가 application.properties의 spring.rabbitmq 설정으로 만들어 준다.
+ * RabbitTemplate은 Spring Boot가 core-defaults.properties의 spring.rabbitmq 설정으로 만들어 준다.
  *
  * 발행 확인(publisher confirms)을 쓴다 (메시지 큐 실습 6단계).
  * RabbitMQ의 발행은 기본적으로 "보내고 끝"이다. 브로커가 메시지를 받았는지 보내는 쪽은 알 수 없다.

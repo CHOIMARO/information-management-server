@@ -2,11 +2,9 @@ package io.github.qkqnfld.information_management.common.security
 
 import io.github.qkqnfld.information_management.common.presentation.ErrorResponse
 import jakarta.servlet.http.HttpServletResponse
-import org.springframework.boot.actuate.autoconfigure.web.server.ManagementPortType
 import org.springframework.boot.security.autoconfigure.actuate.web.servlet.EndpointRequest
 import org.springframework.context.annotation.Bean
 import org.springframework.context.annotation.Configuration
-import org.springframework.core.env.Environment
 import org.springframework.http.HttpMethod
 import org.springframework.http.MediaType
 import org.springframework.security.config.annotation.web.builders.HttpSecurity
@@ -23,24 +21,14 @@ import tools.jackson.databind.ObjectMapper
  *
  * 이 규칙은 공개 포트와 관리 포트(Actuator)에 모두 적용된다.
  * 관리 포트의 운영 정보는 로그인 없이 보여 준다. 그 포트를 인터넷에 열지 않는 것이 보호 장치다.
- * 그래서 관리 포트가 공개 포트와 나뉘어 있지 않으면 서버를 시작하지 않는다.
+ * 그래서 관리 포트가 공개 포트와 나뉘어 있지 않으면 서버를 시작하지 않는다 (:core의 ManagementPortGuard가 확인한다).
  */
 @Configuration
 @EnableWebSecurity
 class SecurityConfig(
     private val jwtAuthenticationFilter: JwtAuthenticationFilter,
     private val objectMapper: ObjectMapper,
-    environment: Environment,
 ) {
-
-    init {
-        // 아래 규칙은 Actuator를 로그인 없이 연다. 관리 포트가 따로 있을 때만 안전하다.
-        // 포트가 같으면 운영 정보(주기 작업의 클래스 이름, 예외 내용 등)가 공개 포트로 나간다.
-        check(ManagementPortType.get(environment) == ManagementPortType.DIFFERENT) {
-            "management.server.port를 server.port와 다른 값으로 설정해야 합니다. " +
-                "같은 포트에서는 Actuator의 운영 정보가 로그인 없이 공개됩니다."
-        }
-    }
 
     @Bean
     fun securityFilterChain(http: HttpSecurity): SecurityFilterChain {
@@ -59,7 +47,8 @@ class SecurityConfig(
                     .requestMatchers(HttpMethod.GET, "/dubbing-options").permitAll()
                     // 공개 포트의 헬스 체크. 로드밸런서와 배포 스크립트는 토큰이 없다. 응답에는 상태(UP, DOWN)만 있다.
                     .requestMatchers(HttpMethod.GET, "/livez", "/readyz").permitAll()
-                    // 관리 포트의 Actuator. 관리 포트가 따로 있으면 이 규칙은 관리 포트로 온 요청에만 맞는다.
+                    // 관리 포트의 Actuator. 이 규칙은 Actuator를 로그인 없이 연다. 관리 포트가 따로 있을 때만 안전하다.
+                    // 관리 포트가 따로 있으면 이 규칙은 관리 포트로 온 요청에만 맞는다 (ManagementPortGuard가 보장한다).
                     // 공개 포트의 /actuator/** 는 이 규칙에 맞지 않고, 아래의 "로그인 필수"로 간다.
                     .requestMatchers(EndpointRequest.toAnyEndpoint()).permitAll()
                     // (개발용) API 테스트 페이지. 로그인 전에도 열려야 하므로 GET만 허용한다

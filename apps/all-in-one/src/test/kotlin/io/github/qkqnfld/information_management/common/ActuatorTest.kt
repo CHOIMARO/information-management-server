@@ -1,8 +1,7 @@
 package io.github.qkqnfld.information_management.common
 
-import io.github.qkqnfld.information_management.common.security.SecurityConfig
+import io.github.qkqnfld.information_management.common.security.ManagementPortGuard
 import io.github.qkqnfld.information_management.support.TestMembers
-import org.mockito.kotlin.mock
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.boot.test.web.server.LocalManagementPort
@@ -110,7 +109,7 @@ class ActuatorTest {
         val targets = (body["fixedDelay"] + body["cron"]).map { it["runnable"]["target"].asString() }
         val expected = listOf(
             "WithdrawalTaskWorker.processNext",
-            "OutboxRelay.relay",
+            "OutboxRelayScheduler.relayPending",
             "DubbingJobWorker.republishStuckJobs",
             "RefreshTokenCleanupScheduler.deleteExpiredTokens",
             "OutboxCleanupScheduler.deleteOldPublishedMessages",
@@ -183,23 +182,19 @@ class ActuatorTest {
     // ===================== 시작 검사 =====================
 
     @Test
-    fun `관리 포트가 공개 포트와 나뉘어 있지 않으면 보안 설정을 만들 수 없다`() {
+    fun `관리 포트가 공개 포트와 나뉘어 있지 않으면 서버를 시작할 수 없다`() {
         // 관리 포트를 정하지 않았다 = 공개 포트와 같다
         assertFailsWith<IllegalStateException> {
-            SecurityConfig(mock(), objectMapper, MockEnvironment().withProperty("server.port", "8080"))
+            ManagementPortGuard(MockEnvironment().withProperty("server.port", "8080"))
         }
         // 같은 값으로 정했다
         assertFailsWith<IllegalStateException> {
-            SecurityConfig(
-                mock(),
-                objectMapper,
+            ManagementPortGuard(
                 MockEnvironment().withProperty("server.port", "8080").withProperty("management.server.port", "8080"),
             )
         }
         // 다른 값이면 만들 수 있다
-        SecurityConfig(
-            mock(),
-            objectMapper,
+        ManagementPortGuard(
             MockEnvironment().withProperty("server.port", "8080").withProperty("management.server.port", "9080"),
         )
     }

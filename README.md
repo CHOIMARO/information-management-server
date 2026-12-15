@@ -81,7 +81,7 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 - JDK 17 이상 (Gradle을 실행하는 데 필요하다)
 - 컴파일과 실행에 쓰는 Java 21은 Gradle toolchain이 자동으로 받는다.
 
-### 로컬에서 실행 (앱은 Gradle, DB와 브로커는 Docker)
+### 로컬에서 실행 (서버는 Gradle, DB와 브로커는 Docker)
 
 1. PostgreSQL 컨테이너를 띄운다.
 
@@ -120,16 +120,21 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 - RabbitMQ 관리 화면은 <http://localhost:15672>다. 계정은 [compose.yaml](compose.yaml)에 있다.
 - 주의: `JWT_SECRET`을 실행할 때마다 새로 만들면 이전에 발급한 토큰은 무효가 된다. 토큰을 유지하려면 같은 값을 쓴다.
 - SNS 로그인과 더빙은 해당 환경변수를 넣어야 동작한다. [환경변수](#환경변수)를 본다.
+- 이 명령은 한 프로그램(`all-in-one`)이 요청도 받고 백그라운드 일도 하게 띄운다.
+  프로그램 둘로 띄우는 방법은 아래의 컨테이너 실행과 [아키텍처](#아키텍처)의 "프로그램"을 본다.
 
-### 앱까지 컨테이너로 실행
+### 서버까지 컨테이너로 실행
 
 ```bash
 JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
 ```
 
-- 이 명령은 DB, RabbitMQ, 앱을 함께 띄운다. 앱은 DB와 RabbitMQ가 접속을 받을 수 있을 때 시작한다.
-- 호스트 포트는 `APP_PORT`로 바꾼다. 예: `APP_PORT=8082`.
-- 관리 포트의 호스트 포트는 `APP_MANAGEMENT_PORT`로 바꾼다 (기본 9080). 이 컴퓨터 안에서만 접속할 수 있다.
+- 이 명령은 DB, RabbitMQ, 서버를 함께 띄운다. 서버는 DB와 RabbitMQ가 접속을 받을 수 있을 때 시작한다.
+- 서버는 프로그램 둘로 뜬다. `api`가 요청을 받고, `worker`가 백그라운드 일(더빙 합성, 탈퇴 후처리, 주기 작업)을 한다.
+- 한쪽만 다시 만들어 띄울 수 있다. 예: `docker compose up -d --build worker`. 그동안 다른 쪽은 계속 돈다.
+- `api`의 호스트 포트는 `APP_PORT`로 바꾼다 (기본 8080). 예: `APP_PORT=8082`.
+- 관리 포트의 호스트 포트는 `APP_MANAGEMENT_PORT`(`api`, 기본 9080)와 `WORKER_MANAGEMENT_PORT`(`worker`, 기본 9081)로 바꾼다.
+  관리 포트는 이 컴퓨터 안에서만 접속할 수 있다. `worker`는 공개 포트를 내보내지 않는다.
 - 중지는 `docker compose down`이다. DB 데이터는 volume에 남는다. RabbitMQ의 큐와 메시지는 사라진다.
 - DB 데이터까지 지우려면 `docker compose down -v`를 쓴다.
 
@@ -273,6 +278,8 @@ curl "http://localhost:9080/actuator/metrics/backlog.oldest.age?tag=queue:outbox
 - `/actuator/health`를 로드밸런서의 헬스 체크로 쓰지 않는다. 브로커가 내려가면 이 주소는 `DOWN`이 된다.
   그때도 서버는 요청을 받는다 (더빙 요청의 메시지는 보낼 편지함에 남는다).
 - `/readyz`에는 DB와 브로커를 넣지 않았다. 모든 서버가 함께 쓰는 시스템이 잠깐 느려지면 모든 서버가 동시에 빠지기 때문이다.
+- 프로그램 둘로 띄우면 두 프로그램이 각자 이 두 포트를 연다. `worker`의 공개 포트에는 API가 없고 헬스 체크 두 개만 있다.
+  주기 작업의 실행 기록은 `worker`의 관리 포트에서 본다 (compose에서는 9081). `api`의 주기 작업은 밀린 일 세기 하나뿐이다.
 
 주기 작업의 실행 기록을 읽을 때 알아 둘 점:
 
@@ -326,6 +333,12 @@ curl "http://localhost:9080/actuator/metrics/backlog.oldest.age?tag=queue:outbox
    docker compose up -d prometheus grafana
    ```
 
+   서버를 프로그램 둘(compose의 `api`와 `worker`)로 띄웠으면 두 프로그램을 모두 읽는 설정으로 띄운다.
+
+   ```bash
+   PROMETHEUS_CONFIG=prometheus.split.yml docker compose up -d prometheus grafana
+   ```
+
 3. 화면을 연다.
    - 그래프: <http://localhost:3000> ("밀린 일" 대시보드가 첫 화면이다)
    - 경보의 상태: <http://localhost:9090/alerts>
@@ -362,6 +375,11 @@ curl "http://localhost:9080/actuator/metrics/backlog.oldest.age?tag=queue:outbox
 - Grafana는 보기만 할 수 있다. 쿼리를 시험할 때는 Prometheus의 화면(<http://localhost:9090>)을 쓴다.
 - Prometheus는 `host.docker.internal:9080`으로 서버를 읽는다. Docker Desktop에서 동작한다.
   서버의 관리 포트를 다른 값으로 띄웠으면 [prometheus.yml](monitoring/prometheus/prometheus.yml)의 대상도 바꾼다.
+- 설정 파일이 둘이다. 설정 파일이 "떠 있어야 하는 서버"의 목록을 정하기 때문이다.
+  [prometheus.yml](monitoring/prometheus/prometheus.yml)은 서버 하나(9080)를, [prometheus.split.yml](monitoring/prometheus/prometheus.split.yml)은 `api`(9080)와 `worker`(9081)를 읽는다.
+  Prometheus는 "띄우지 않은 서버"와 "내려간 서버"를 구분하지 못한다. 목록에 있는데 읽히지 않으면 `ServerDown`이 울린다.
+- 밀린 일의 지표는 두 프로그램이 모두 낸다. `worker`가 내려가면 일이 밀리는데, 그때 `worker`는 지표를 내지 못한다.
+  `api`가 센 값으로 `BacklogStalled`가 울린다. 경보 규칙과 대시보드는 `max by (queue)`로 큐마다 값 하나로 줄인다.
 
 ## 아키텍처
 
@@ -377,19 +395,57 @@ curl "http://localhost:9080/actuator/metrics/backlog.oldest.age?tag=queue:outbox
 | `:core` | 라이브러리 | 실제로 일하는 코드. 엔티티, Service, 리포지토리, 외부 연동, 공용 요소, Flyway 파일 |
 | `:api` | 라이브러리 | 요청을 받는 코드. 컨트롤러와 DTO, 오류 응답, 로그인 검사(Spring Security), API 문서 |
 | `:worker` | 라이브러리 | 백그라운드 일을 시작하는 코드. 메시지 리스너, 주기 작업 |
-| `:apps:all-in-one` | 실행 | main 클래스와 설정 파일. `:api`와 `:worker`를 모두 담아 실행 jar를 만든다 |
+| `:apps:api-server` | 실행 | `:core` + `:api`. 요청을 받는 프로그램 |
+| `:apps:worker-server` | 실행 | `:core` + `:worker`. 백그라운드 일을 하는 프로그램 |
+| `:apps:all-in-one` | 실행 | `:core` + `:api` + `:worker`. 한 프로그램이 모든 일을 한다 |
 
 ```
-:apps:all-in-one ──┬──▶ :api ──────┐
-                   └──▶ :worker ───┴──▶ :core
+:apps:api-server ─────▶ :api ──────┐
+:apps:all-in-one ──┬──▶ :api       ├──▶ :core
+                   └──▶ :worker    │
+:apps:worker-server ──▶ :worker ───┘
 ```
 
 - `:core`는 다른 모듈을 모른다. `:api`와 `:worker`는 서로를 모른다. 이 방향을 어기면 컴파일되지 않는다.
 - `:api`와 `:worker`는 DB의 행과 브로커의 메시지로만 이어진다. 한쪽이 다른 쪽의 코드를 부르지 않는다.
 - 일의 내용(트랜잭션, 상태 변경)은 `:core`의 Service에 있다. `:api`와 `:worker`는 그 Service를 부른다.
 - Spring Security, Spring MVC, springdoc은 `:api`에만 있다. `:core`와 `:worker`의 코드는 그 라이브러리를 쓸 수 없다.
-- 모듈은 코드를 담는 단위다. 프로그램을 몇 개 띄우는지와는 다르다. 지금은 한 프로그램(`all-in-one`)이 요청도 받고 백그라운드 일도 한다.
+- 실행 모듈에는 main 클래스와 설정 파일만 있다. 프로그램이 하는 일은 담은 모듈이 정한다. 켜고 끄는 설정이 없다.
+- 설정 파일은 모듈마다 하나씩 있다 (`core-defaults.properties`, `api-defaults.properties`, `worker-defaults.properties`).
+  실행 모듈의 `application.properties`가 담은 모듈의 파일을 가져온다 (`spring.config.import`).
 - 라이브러리의 버전은 [gradle/libs.versions.toml](gradle/libs.versions.toml)에 있다. 모듈이 함께 쓰는 빌드 설정은 [buildSrc](buildSrc)에 있다.
+
+### 프로그램
+
+프로그램은 실행 중인 Spring Boot 하나다. 컨테이너 하나와 같다. 띄우는 방법은 두 가지다.
+
+| 프로그램 | 받는 요청 | 메시지 리스너 | 주기 작업 | 쓰는 곳 |
+|---|---|---|---|---|
+| `api-server` | 앱의 API | 없음 | 1개 (밀린 일 세기) | 따로 띄울 때 |
+| `worker-server` | 없음 (헬스 체크만) | 더빙 작업 큐 | 6개 (탈퇴 후처리, 주기 전달, 더빙 점검, 정리 배치 2개, 밀린 일 세기) | 따로 띄울 때 |
+| `all-in-one` | 앱의 API | 더빙 작업 큐 | 6개 | 내 컴퓨터, 전체 흐름 테스트, CI의 이미지 |
+
+```
+앱 ──▶ [api-server] ──(작업 저장)──▶ DB ◀──(상태 변경)── [worker-server] ──▶ Typecast, S3
+            └────────(메시지)──────▶ RabbitMQ ──(메시지)──────┘
+```
+
+- 두 프로그램은 서로를 부르지 않는다. DB의 행과 브로커의 메시지로만 이어진다. 그래서 한쪽을 다시 띄워도 다른 쪽은 계속 돈다.
+- 나누면 더빙 합성이 몰려도 요청을 받는 쪽의 CPU, 메모리, DB 연결을 쓰지 않는다. 두 프로그램을 따로 배포하고 따로 늘릴 수 있다.
+- `worker-server`가 내려가도 `api-server`는 요청을 받는다. 더빙 작업은 `PENDING`으로 쌓이고, `worker-server`가 뜨면 처리된다.
+- 밀린 일은 두 프로그램이 모두 센다. `worker-server`가 내려간 동안에도 `api-server`가 "일이 밀리고 있다"는 지표를 낸다.
+- 보낼 편지함의 커밋 직후 전달은 메시지를 저장한 프로그램이 한다. 10초 주기 전달은 `worker-server`만 한다.
+  `api-server`만 떠 있으면, 커밋 직후에 보내지 못한 메시지는 `worker-server`가 뜰 때까지 남는다.
+- 두 프로그램은 `:core`를 함께 담는다. 그래서 같은 환경변수가 필요하다. `worker-server`도 `JWT_SECRET`이 없으면 시작하지 않는다.
+- 두 프로그램 모두 시작할 때 Flyway를 실행한다. Flyway가 DB 잠금으로 한 번에 하나만 실행되게 한다.
+- `worker-server`에도 웹 서버가 뜬다. 헬스 체크와 운영 정보를 HTTP로 보여 주기 위해서다. Spring Security는 없다.
+- 주의: `worker-server`를 여러 개 띄우면 주기 작업이 프로그램마다 돈다. 지금의 주기 작업은 여러 번 돌아도 결과가 같다. 중복 실행은 아직 막지 않았다.
+- 한 컴퓨터에서 Gradle로 두 프로그램을 띄울 때는 한쪽의 포트를 바꾼다.
+
+  ```bash
+  JWT_SECRET=<같은 값> ./gradlew :apps:api-server:bootRun
+  JWT_SECRET=<같은 값> ./gradlew :apps:worker-server:bootRun --args='--server.port=8081 --management.server.port=9081'
+  ```
 
 ### 패키지
 
@@ -521,7 +577,7 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 1. Service가 `Outbox.add()`로 메시지를 보낼 편지함(`outbox_messages`)에 저장한다. 도메인의 변경과 같은 트랜잭션이다.
 2. 전달자(`OutboxRelay`)가 커밋 직후에 그 메시지를 브로커로 보낸다.
 3. 브로커가 메시지를 큐에 넣었다고 응답하면, 전달자가 보낸 시각(`published_at`)을 기록한다.
-4. 전달자는 10초마다 아직 보내지 못한 메시지를 다시 보낸다.
+4. 10초마다 전달자가 아직 보내지 못한 메시지를 다시 보낸다. 이 주기 실행은 작업 쪽 프로그램에서만 돈다 (`OutboxRelayScheduler`).
 
 - 전달자는 브로커의 응답을 두 가지로 확인한다.
   - 발행 확인(publisher confirms): 브로커가 메시지마다 ack 또는 nack을 보낸다. nack과 시간 초과(5초)는 실패다.
@@ -593,7 +649,9 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 ```
 
 - **Docker가 필요하다.** Testcontainers가 PostgreSQL 17 컨테이너를 자동으로 띄운다.
-- 서버를 띄우는 테스트(`@SpringBootTest`)는 `apps/all-in-one`에 있다. 서버를 띄우지 않는 단위 테스트는 `core`에 있다.
+- 기능을 검증하는 서버 테스트(`@SpringBootTest`)는 `apps/all-in-one`에 있다. 서버를 띄우지 않는 단위 테스트는 `core`에 있다.
+- 프로그램의 구성 테스트는 `apps/api-server`(`ApiServerTest`)와 `apps/worker-server`(`WorkerServerTest`)에 있다.
+  프로그램을 실제로 띄워서 "요청을 받는 쪽에는 주기 작업과 리스너가 없다", "작업 쪽에는 API가 없다"를 확인한다.
 - 브로커를 거치는 흐름은 `DubbingJobMessagingTest`가 RabbitMQ 컨테이너(Testcontainers)로 검증한다.
 - 운영과 같은 DB로 테스트한다. DB 방언 차이로 생기는 오류를 미리 잡는다.
 - API 테스트는 `@SpringBootTest` + MockMvc로 HTTP 요청부터 DB까지 통과시킨다.
@@ -603,8 +661,8 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 밀린 일의 지표도 자동으로 세지 않게 막고, 테스트가 `BacklogMetrics.sample()`을 직접 호출한다.
 - 더빙은 리스너의 자동 시작과 전달자를 끄고, 테스트가 `onJobMessage()`와 `OutboxRelay.relay()`를 직접 호출한다.
 - 서비스가 보낸 메시지는 `outbox_messages`의 행으로 확인한다.
-- 주의: 테스트용 `application.properties`는 main의 파일을 대체한다. main에 필수 속성을 추가하면 테스트 쪽에도 추가한다.
-  두 파일 모두 `apps/all-in-one`에 있다.
+- 주의: `apps/all-in-one`의 테스트용 `application.properties`는 main의 `application.properties`를 대체한다.
+  그래서 그 테스트는 모듈의 설정 파일(`*-defaults.properties`)도 읽지 않는다. 모듈의 설정 파일에 필수 속성을 추가하면 테스트용 파일에도 추가한다.
 
 ## CI와 배포
 
@@ -621,6 +679,8 @@ GitHub Actions 워크플로([.github/workflows/ci.yml](.github/workflows/ci.yml)
 - AWS 자격 증명은 OIDC로 받는다. 액세스 키를 GitHub 시크릿에 저장하지 않는다.
 - 배포는 이 커밋의 이미지(`sha-<커밋>`)를 쓴다. 어떤 커밋이 떠 있는지 정확히 알 수 있다.
 - 지금 EC2는 개발 서버다. 출시할 때 운영 서버로 전환한다.
+- CI의 이미지는 `all-in-one`을 담는다 ([Dockerfile](Dockerfile)의 기본값). 그래서 배포는 컨테이너 하나다.
+  프로그램별 이미지는 `docker build --build-arg APP=api-server .`처럼 만든다. CI는 아직 프로그램별 이미지를 만들지 않는다.
 
 ## 문서
 

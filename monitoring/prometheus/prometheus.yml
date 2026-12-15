@@ -1,4 +1,6 @@
 # Prometheus 설정. 로컬 개발용이다. compose.yaml의 prometheus 서비스가 이 파일을 읽는다.
+# 이 파일은 서버를 한 프로그램(all-in-one)으로 띄웠을 때 쓴다. 기본으로 이 파일을 읽는다.
+# 프로그램 둘(api, worker)로 띄웠을 때는 prometheus.split.yml을 쓴다 (그 파일의 머리말 참고).
 #
 # Prometheus가 하는 일은 두 가지다.
 #   1. 서버의 /actuator/prometheus를 주기마다 읽어서(scrape) 값을 시간순으로 쌓는다.
@@ -25,6 +27,6 @@ scrape_configs:
     static_configs:
       # 서버의 관리 포트(9080). 공개 포트(8080)에는 이 주소가 없다.
       # host.docker.internal: 컨테이너 안에서 이 컴퓨터를 가리키는 이름이다 (Docker Desktop).
-      # 서버를 IntelliJ나 Gradle로 띄워도, compose의 app으로 띄워도 이 컴퓨터의 9080으로 닿는다.
+      # IntelliJ나 Gradle로 띄운 서버(all-in-one)의 관리 포트가 이 컴퓨터의 9080이다.
       # 관리 포트를 다른 값으로 띄웠으면 이 숫자도 바꾼다.
       - targets: ["host.docker.internal:9080"]
