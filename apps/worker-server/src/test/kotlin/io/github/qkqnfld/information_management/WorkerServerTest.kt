@@ -109,7 +109,7 @@ class WorkerServerTest {
         val expected = listOf(
             "WithdrawalTaskWorker.processNext",
             "OutboxRelayScheduler.relayPending",
-            "DubbingJobWorker.republishStuckJobs",
+            "DubbingStuckJobScheduler.republishStuckJobs",
             "RefreshTokenCleanupScheduler.deleteExpiredTokens",
             "OutboxCleanupScheduler.deleteOldPublishedMessages",
             "BacklogMetrics.sample",
@@ -151,7 +151,7 @@ class WorkerServerTest {
         // :core의 설정 (core-defaults.properties)
         assertEquals("health,scheduledtasks,metrics,prometheus", environment.getProperty("management.endpoints.web.exposure.include"))
         // :worker의 설정 (worker-defaults.properties)
-        assertEquals("7", environment.getProperty("outbox.cleanup.retention-days"))
+        assertEquals("10000", environment.getProperty("outbox.relay.fixed-delay-ms"))
         // :api의 설정 (api-defaults.properties)은 읽지 않는다. 이 프로그램은 그 모듈을 담지 않았다
         assertNull(environment.getProperty("springdoc.paths-to-exclude"))
     }

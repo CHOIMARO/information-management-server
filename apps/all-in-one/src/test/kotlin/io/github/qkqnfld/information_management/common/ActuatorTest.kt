@@ -110,7 +110,7 @@ class ActuatorTest {
         val expected = listOf(
             "WithdrawalTaskWorker.processNext",
             "OutboxRelayScheduler.relayPending",
-            "DubbingJobWorker.republishStuckJobs",
+            "DubbingStuckJobScheduler.republishStuckJobs",
             "RefreshTokenCleanupScheduler.deleteExpiredTokens",
             "OutboxCleanupScheduler.deleteOldPublishedMessages",
             "BacklogMetrics.sample",

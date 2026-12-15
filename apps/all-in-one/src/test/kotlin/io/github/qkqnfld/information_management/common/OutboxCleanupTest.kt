@@ -1,6 +1,6 @@
 package io.github.qkqnfld.information_management.common
 
-import io.github.qkqnfld.information_management.common.messaging.OutboxCleanupScheduler
+import io.github.qkqnfld.information_management.common.messaging.Outbox
 import io.github.qkqnfld.information_management.common.messaging.OutboxMessage
 import io.github.qkqnfld.information_management.common.messaging.OutboxMessageRepository
 import org.junit.jupiter.api.AfterEach
@@ -13,15 +13,16 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 /**
- * 보낼 편지함 정리 배치 테스트.
- * 스케줄(새벽 4시 30분)을 기다릴 수는 없다. 그래서 스케줄에 걸린 메서드를 직접 불러 로직만 검증한다.
+ * 보낼 편지함 정리 테스트.
+ * "언제 도는가"(OutboxCleanupScheduler)와 "무엇을 하는가"(Outbox)는 다른 클래스에 있다.
+ * 스케줄(새벽 4시 30분)을 기다릴 수는 없다. 그래서 일의 내용인 Outbox의 메서드를 직접 부른다.
  * 보관 기간은 기본값(7일)이다.
  */
 @SpringBootTest
 class OutboxCleanupTest {
 
     @Autowired
-    private lateinit var scheduler: OutboxCleanupScheduler
+    private lateinit var outbox: Outbox
 
     @Autowired
     private lateinit var outboxMessageRepository: OutboxMessageRepository
@@ -40,7 +41,7 @@ class OutboxCleanupTest {
         val publishedLongAgo = save(createdAt = now.minusDays(8), publishedAt = now.minusDays(8))
         val publishedRecently = save(createdAt = now.minusDays(6), publishedAt = now.minusDays(6))
 
-        scheduler.deleteOldPublishedMessages()
+        outbox.deleteOldPublished()
 
         assertNull(outboxMessageRepository.findByIdOrNull(publishedLongAgo.id), "보낸 지 8일이 지난 메시지는 지워야 한다")
         assertNotNull(outboxMessageRepository.findByIdOrNull(publishedRecently.id), "보낸 지 6일인 메시지는 남아야 한다")
@@ -51,7 +52,7 @@ class OutboxCleanupTest {
         // 브로커가 오래 꺼져 있어서 30일 동안 나가지 못한 메시지다. 전달자가 보내야 하므로 지우면 안 된다.
         val unpublished = save(createdAt = LocalDateTime.now().minusDays(30), publishedAt = null)
 
-        scheduler.deleteOldPublishedMessages()
+        outbox.deleteOldPublished()
 
         assertNotNull(outboxMessageRepository.findByIdOrNull(unpublished.id), "보내지 않은 메시지는 남아야 한다")
     }
@@ -62,7 +63,7 @@ class OutboxCleanupTest {
         val now = LocalDateTime.now()
         val publishedLate = save(createdAt = now.minusDays(30), publishedAt = now.minusDays(1))
 
-        scheduler.deleteOldPublishedMessages()
+        outbox.deleteOldPublished()
 
         assertNotNull(outboxMessageRepository.findByIdOrNull(publishedLate.id), "보낸 지 1일인 메시지는 남아야 한다")
     }

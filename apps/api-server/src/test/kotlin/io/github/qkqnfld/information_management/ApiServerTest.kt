@@ -101,6 +101,7 @@ class ApiServerTest {
     fun `백그라운드 일을 시작하는 클래스가 이 프로그램에 없다`() {
         val workerClasses = listOf(
             "dubbing.application.DubbingJobWorker",
+            "dubbing.application.DubbingStuckJobScheduler",
             "member.application.WithdrawalTaskWorker",
             "member.application.RefreshTokenCleanupScheduler",
             "common.messaging.OutboxCleanupScheduler",
@@ -119,7 +120,7 @@ class ApiServerTest {
         // :api의 설정 (api-defaults.properties)
         assertEquals("/memos/**,/tags/**", environment.getProperty("springdoc.paths-to-exclude"))
         // :worker의 설정 (worker-defaults.properties)은 읽지 않는다. 이 프로그램은 그 모듈을 담지 않았다
-        assertNull(environment.getProperty("outbox.cleanup.retention-days"))
+        assertNull(environment.getProperty("outbox.relay.fixed-delay-ms"))
     }
 
     @Test

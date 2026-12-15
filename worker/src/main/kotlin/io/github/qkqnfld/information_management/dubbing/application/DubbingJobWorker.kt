@@ -12,7 +12,6 @@ import org.springframework.amqp.rabbit.annotation.RabbitListener
 import org.springframework.amqp.support.AmqpHeaders
 import org.springframework.messaging.handler.annotation.Header
 import org.springframework.messaging.handler.annotation.Payload
-import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 
 /**
@@ -21,8 +20,9 @@ import org.springframework.stereotype.Component
  * 처리는 모두 메시지가 시작시킨다.
  * - onJobMessage: RabbitMQ 큐에서 작업 id를 받으면 그 작업을 처리한다.
  *   새 작업, 다시 시도할 작업, 서버가 멈춰서 되돌아온 작업이 모두 메시지로 온다.
- * - republishStuckJobs: 30초마다 DB를 확인하는 점검이다. 작업을 직접 처리하지 않는다.
+ * - republishStuckJobs: DB를 확인하는 점검이다. 작업을 직접 처리하지 않는다.
  *   오래 멈춘 작업을 찾아 그 id를 큐에 다시 넣기만 한다.
+ *   30초마다 DubbingStuckJobScheduler가 이 메서드를 부른다.
  *
  * 메시지를 보내는 일은 보낼 편지함(Outbox)이 맡는다 (메시지 큐 실습 5단계).
  * DubbingJobService가 작업을 저장하거나 되돌릴 때 메시지를 같은 트랜잭션으로 저장한다.
@@ -51,8 +51,7 @@ class DubbingJobWorker(
 
     /**
      * 점검: 오래 멈춘 작업을 찾아 그 id를 큐에 다시 넣는다. 작업을 직접 처리하지 않는다.
-     * fixedDelay: 이전 실행이 끝난 뒤 지정한 시간(기본 30초)이 지나면 다시 실행한다.
-     * 테스트는 initial-delay를 길게 잡아 자동 실행을 막고, 필요할 때 이 메서드를 직접 부른다.
+     * 주기마다 DubbingStuckJobScheduler가 부른다. 테스트는 이 메서드를 직접 부른다.
      *
      * 보낼 편지함을 거치지 않고 브로커로 바로 보낸다. 이 점검은 DB의 상태를 바꾸지 않는다.
      * 그래서 메시지와 함께 저장할 변경이 없다. 보내지 못해도 다음 점검이 다시 보낸다.
@@ -61,10 +60,6 @@ class DubbingJobWorker(
      * 큐가 기준 시간보다 오래 밀리면, 이미 메시지가 있는 작업의 id도 한 번 더 넣는다.
      * 그래도 안전하다. 받는 쪽이 DB의 상태를 확인하고, 이미 가져간 작업의 메시지는 버린다.
      */
-    @Scheduled(
-        fixedDelayString = "\${dubbing.worker.fixed-delay-ms:30000}",
-        initialDelayString = "\${dubbing.worker.initial-delay-ms:5000}",
-    )
     fun republishStuckJobs() {
         val jobIds = dubbingJobService.findStuckJobIds()
         if (jobIds.isEmpty()) return

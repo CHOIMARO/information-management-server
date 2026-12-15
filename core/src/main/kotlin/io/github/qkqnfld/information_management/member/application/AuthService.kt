@@ -229,6 +229,21 @@ class AuthService(
     }
 
     /**
+     * 만료된 refresh 토큰을 모두 삭제한다. 정리 배치(RefreshTokenCleanupScheduler, :worker)가 부른다.
+     *
+     * 만료된 행은 요청의 흐름에서 지울 계기가 없다. 재발급이 실패하면 예외로 롤백되기 때문이다 (refresh 참고).
+     * 그래서 주기 작업으로 지운다.
+     *
+     * 여러 번 실행해도 결과가 같다. 그래서 두 프로그램이 함께 실행해도 안전하다.
+     *
+     * @param now 기준 시각. 만료 시각이 이 시각보다 앞선 토큰을 지운다
+     * @return 삭제한 토큰의 수
+     */
+    @Transactional
+    fun deleteExpiredRefreshTokens(now: LocalDateTime = LocalDateTime.now()): Long =
+        refreshTokenRepository.deleteByExpiresAtBefore(now)
+
+    /**
      * access + refresh 발급. refresh는 예측 불가능한 난수(UUID v4)로 만들고, DB에는 해시만 저장한다.
      * @param familyId 로그인이면 새 묶음, 재발급이면 이전 토큰의 묶음을 이어받는다.
      */

@@ -29,7 +29,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   그 뒤 재사용되면 묶음 전체 삭제 + 401 (noRollbackFor로 삭제를 커밋). 로그아웃 = 묶음 삭제. permitAll: /auth/**, GET /dubbing-options, GET /livez·/readyz(헬스 체크, 아래).
   나머지는 `Authorization: Bearer <access>` 필수. JwtAuthenticationFilter는 토큰의 회원이 아직 있는지도
   확인한다(ActiveMemberChecker, 탈퇴 직후 남은 access 토큰 거절).
-  만료 refresh는 매일 04시 @Scheduled 배치(RefreshTokenCleanupScheduler)가 정리한다.
+  만료 refresh는 매일 04시 @Scheduled 배치(RefreshTokenCleanupScheduler → AuthService.deleteExpiredRefreshTokens)가 정리한다.
 - 로그인은 SNS(카카오·구글·Apple)뿐이고 이메일 가입·로그인은 없다. 첫 SNS 로그인이 곧 가입(find-or-create)이다.
   카카오: access 토큰으로 user/me 조회 + access_token_info의 app_id가 KAKAO_APP_ID인지 확인.
   구글·Apple: 공개키(JWKS, JwksKeyLocator)로 서버가 직접 서명 검증 + aud 확인.
@@ -96,7 +96,8 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   다시 시도하려고 기다리는 작업에는 다음 시도 시각(DubbingJob.nextAttemptAt)을 기록한다. 그 작업의 상태는 새 작업과 같은 PENDING이다.
   그 시각 전에 온 메시지(중복)는 작업을 시작하지 않고 대기 큐로 돌려보낸다. 그래서 중복 메시지가 재시도 대기를 건너뛰지 못한다.
   테스트는 next_attempt_at을 과거로 옮겨서 대기 시간이 지난 상황을 만든다 (DubbingJobApiTest.passRetryDelay).
-  오래 멈춘 작업(PENDING 5분, PROCESSING 5분)은 점검(@Scheduled republishStuckJobs)이 메시지를 브로커로 바로 다시 보낸다 (마지막 안전망).
+  오래 멈춘 작업(PENDING 5분, PROCESSING 5분)은 점검(DubbingJobWorker.republishStuckJobs)이 메시지를 브로커로 바로 다시 보낸다 (마지막 안전망).
+  점검은 30초마다 DubbingStuckJobScheduler(@Scheduled)가 시작한다.
   로컬 브로커: `docker compose up -d rabbitmq` (5672, 관리 화면 15672). 큐의 인자를 바꾸면 브로커의 기존 큐를 먼저 지운다.
   `docker compose up -d --build`는 브로커도 함께 띄운다. 서버 컨테이너(api, worker)는 서비스 이름으로 접속한다 (SPRING_RABBITMQ_HOST=rabbitmq).
   속도는 배율(speed 0.5~2.0, Typecast audio_tempo),
@@ -121,7 +122,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   그동안 뒤의 메시지는 그대로 나간다. 브로커에 접속할 수 없을 때는 미루지 않는다.
   보내지 못한 메시지는 나중에 나가므로 도착 순서는 보장하지 않는다. 받는 쪽은 순서에 기대지 않고 DB의 상태로 판단한다.
   전달 보장은 "최소 한 번"이다. 받는 쪽은 같은 메시지를 두 번 받아도 한 번만 처리해야 한다.
-  보낸 행은 매일 04시 30분 @Scheduled 배치(OutboxCleanupScheduler)가 보관 기간(outbox.cleanup.retention-days, 7일) 뒤에 지운다.
+  보낸 행은 매일 04시 30분 @Scheduled 배치(OutboxCleanupScheduler → Outbox.deleteOldPublished)가 보관 기간(outbox.cleanup.retention-days, 7일) 뒤에 지운다.
   아직 보내지 않은 행은 지우지 않는다. 테스트는 OutboxRelay.relay()를 직접 부른다 (`OutboxTest`, `OutboxCleanupTest`).
 
 ## 아키텍처: 실용형 레이어드 (선택적 Facade)
@@ -135,7 +136,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 |---|---|
 | `:core` | 실제로 일하는 코드. 엔티티, Service, 리포지토리, 외부 연동, `common`의 공용 요소, Flyway 파일 |
 | `:api` | 요청을 받는 코드. `*/presentation/`(컨트롤러, DTO), `common/presentation`, SecurityConfig, JwtAuthenticationFilter, OpenApiConfig |
-| `:worker` | 백그라운드 일을 시작하는 코드. DubbingJobWorker, WithdrawalTaskWorker, OutboxRelayScheduler, RefreshTokenCleanupScheduler, OutboxCleanupScheduler |
+| `:worker` | 백그라운드 일을 시작하는 코드. DubbingJobWorker, DubbingStuckJobScheduler, WithdrawalTaskWorker, OutboxRelayScheduler, RefreshTokenCleanupScheduler, OutboxCleanupScheduler |
 | `:apps:api-server` | 실행 모듈. `:core` + `:api`. 요청을 받는 프로그램 |
 | `:apps:worker-server` | 실행 모듈. `:core` + `:worker`. 백그라운드 일을 하는 프로그램 (웹 서버는 헬스 체크와 Actuator용으로만 뜬다) |
 | `:apps:all-in-one` | 실행 모듈. `:core` + `:api` + `:worker`. 한 프로그램이 모든 일을 한다 (내 컴퓨터, 전체 흐름 테스트, CI의 이미지) |
@@ -151,6 +152,8 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   worker-server를 여러 개 띄우면 주기 작업이 프로그램마다 돈다 (아직 막지 않았다).
 - 새 파일의 자리: 컨트롤러·DTO·웹 설정 → `:api`. `@RabbitListener`·`@Scheduled`로 일을 시작하는 클래스 → `:worker`. 그 밖 → `:core`.
   일의 내용(트랜잭션, 상태 변경)은 `:core`의 Service에 둔다. `:api`와 `:worker`는 그 Service를 부른다.
+  `~Scheduler`(`:worker`)는 "언제 시작하는가"만 안다. `@Scheduled` 메서드는 일의 내용을 부르기만 한다 (`@Transactional`을 달지 않는다).
+  테스트는 `~Scheduler`가 아니라 일의 내용을 직접 부른다 (예: `AuthService.deleteExpiredRefreshTokens()`, `Outbox.deleteOldPublished()`, `DubbingJobWorker.republishStuckJobs()`).
   BacklogMetrics는 `@Scheduled`가 있지만 `:core`에 있다. 모든 프로그램이 밀린 일을 센다 (worker-server가 멈춰도 api-server가 센 값이 남는다).
   그래서 api-server의 주기 작업은 그것 하나다. `:core`에 다른 주기 작업을 두지 않는다 (ApiServerTest가 막는다).
 - 라이브러리 모듈(`:core`, `:api`, `:worker`)에는 main 클래스를 두지 않는다. `@SpringBootTest`가 main 클래스를 둘 찾으면 테스트가 실패한다.

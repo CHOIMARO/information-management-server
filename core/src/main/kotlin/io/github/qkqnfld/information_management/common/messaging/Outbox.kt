@@ -1,6 +1,7 @@
 package io.github.qkqnfld.information_management.common.messaging
 
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.ApplicationEventPublisher
 import org.springframework.stereotype.Component
 import org.springframework.transaction.annotation.Propagation
@@ -17,6 +18,7 @@ import java.time.LocalDateTime
  * 이 저장은 도메인의 변경과 같은 트랜잭션에서 한다. 그래서 둘 다 저장되거나, 둘 다 저장되지 않는다.
  * 저장한 메시지는 전달자(OutboxRelay)가 브로커로 보낸다 (publishPending).
  * 보내지 못한 메시지는 간격을 늘려 가며 다시 보낸다. 다른 메시지를 막지 않는다.
+ * 보낸 메시지의 행은 보관 기간이 지나면 지운다 (deleteOldPublished).
  *
  * 이 클래스는 여러 도메인의 Service가 함께 쓰는 공용 부품이다 (TokenCipher와 같은 위치).
  * 유스케이스를 가진 Service가 아니다. 그래서 "Service끼리 서로 호출하지 않는다"는 규칙의 대상이 아니다.
@@ -26,6 +28,7 @@ class Outbox(
     private val outboxMessageRepository: OutboxMessageRepository,
     private val messagePublisher: MessagePublisher,
     private val eventPublisher: ApplicationEventPublisher,
+    @Value("\${outbox.cleanup.retention-days:7}") private val retentionDays: Long,
 ) {
 
     private val log = LoggerFactory.getLogger(Outbox::class.java)
@@ -99,6 +102,24 @@ class Outbox(
         // 묶음을 가득 채웠으면 더 남았을 수 있다. 보내지 못한 메시지는 다음 시도 시각이 미뤄져서 다시 읽히지 않는다.
         return messages.size == BATCH_SIZE
     }
+
+    /**
+     * 보낸 지 보관 기간(outbox.cleanup.retention-days, 기본 7일)이 지난 메시지를 지운다.
+     * 정리 배치(OutboxCleanupScheduler, :worker)가 부른다.
+     *
+     * 전달자는 보낸 행을 지우지 않고 보낸 시각만 기록한다. 그래서 메시지를 보낼 때마다 행이 하나씩 쌓인다.
+     * 이 정리가 없으면 테이블이 끝없이 커진다.
+     * 보낸 행을 바로 지우지 않고 며칠 보관하는 이유: 문제가 생겼을 때 "그 메시지가 언제 나갔는지"를 확인하기 위해서다.
+     *
+     * 아직 보내지 않은 메시지는 아무리 오래되어도 지우지 않는다. 그 메시지는 전달자가 보내야 한다.
+     * 여러 번 실행해도 결과가 같다. 그래서 두 프로그램이 함께 실행해도 안전하다.
+     *
+     * @param now 기준 시각. 보낸 시각이 (이 시각 - 보관 기간)보다 앞선 메시지를 지운다
+     * @return 지운 메시지의 수
+     */
+    @Transactional
+    fun deleteOldPublished(now: LocalDateTime = LocalDateTime.now()): Int =
+        outboxMessageRepository.deletePublishedBefore(now.minusDays(retentionDays))
 
     companion object {
         /** 한 번에 읽어서 보내는 메시지의 최대 개수. */

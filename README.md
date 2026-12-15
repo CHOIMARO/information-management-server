@@ -589,7 +589,7 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 브로커에 접속할 수 없을 때는 미루지 않는다. 브로커가 돌아오면 바로 보낸다.
 - 전달 보장은 "최소 한 번"이다. 같은 메시지가 두 번 갈 수 있다. 받는 쪽은 DB의 상태를 확인해 한 번만 처리한다.
 - 도착 순서는 보장하지 않는다. 받는 쪽은 순서에 기대지 않는다.
-- 보낸 행은 보관 기간(7일)이 지나면 매일 04시 30분 배치(`OutboxCleanupScheduler`)가 지운다.
+- 보낸 행은 보관 기간(7일)이 지나면 매일 04시 30분 배치(`OutboxCleanupScheduler` → `Outbox.deleteOldPublished()`)가 지운다.
 - `MessagePublisher` 인터페이스가 발행하는 쪽에서 브로커를 숨긴다. 구현체는 `RabbitMessagePublisher`다.
 
 ### 인증: refresh 토큰 교체와 재사용 감지
@@ -600,7 +600,7 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 같은 로그인에서 이어진 refresh 토큰은 `familyId`로 묶는다.
 - 교체된 토큰은 1분 동안만 다시 받는다. 동시 재발급과 응답 유실에 대비한다.
 - 1분이 지난 뒤 교체된 토큰이 오면 토큰 유출로 보고 묶음 전체를 지운다.
-- 만료된 refresh 토큰은 매일 04시 배치(`RefreshTokenCleanupScheduler`)가 정리한다.
+- 만료된 refresh 토큰은 매일 04시 배치(`RefreshTokenCleanupScheduler` → `AuthService.deleteExpiredRefreshTokens()`)가 정리한다.
 
 ### SNS 토큰 검증
 
@@ -661,6 +661,8 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 밀린 일의 지표도 자동으로 세지 않게 막고, 테스트가 `BacklogMetrics.sample()`을 직접 호출한다.
 - 더빙은 리스너의 자동 시작과 전달자를 끄고, 테스트가 `onJobMessage()`와 `OutboxRelay.relay()`를 직접 호출한다.
 - 서비스가 보낸 메시지는 `outbox_messages`의 행으로 확인한다.
+- 주기 작업은 "언제 시작하는가"(`:worker`의 `~Scheduler`)와 "무엇을 하는가"(`:core`의 Service)가 다른 클래스에 있다.
+  테스트는 일의 내용을 직접 부른다. 예: `AuthService.deleteExpiredRefreshTokens()`, `Outbox.deleteOldPublished()`.
 - 주의: `apps/all-in-one`의 테스트용 `application.properties`는 main의 `application.properties`를 대체한다.
   그래서 그 테스트는 모듈의 설정 파일(`*-defaults.properties`)도 읽지 않는다. 모듈의 설정 파일에 필수 속성을 추가하면 테스트용 파일에도 추가한다.
 
