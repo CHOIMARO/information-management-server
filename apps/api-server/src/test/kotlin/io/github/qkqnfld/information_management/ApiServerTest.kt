@@ -106,11 +106,14 @@ class ApiServerTest {
             "member.application.RefreshTokenCleanupScheduler",
             "common.messaging.OutboxCleanupScheduler",
             "common.messaging.OutboxRelayScheduler",
+            "common.config.SchedulerLockConfig",
         )
         for (name in workerClasses) {
             // 클래스가 jar에 없다. 설정으로 끈 것이 아니다
             assertFailsWith<ClassNotFoundException>(name) { Class.forName("$BASE_PACKAGE.$name") }
         }
+        // 주기 작업의 잠금(ShedLock)도 없다. 그 라이브러리는 :worker만 쓴다
+        assertFailsWith<ClassNotFoundException> { Class.forName("net.javacrumbs.shedlock.core.LockProvider") }
     }
 
     @Test

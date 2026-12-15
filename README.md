@@ -69,6 +69,7 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 | 외부 연동 | Typecast TTS, AWS S3 (AWS SDK v2) |
 | API 문서 | springdoc-openapi 3.2 (Swagger UI) |
 | 상태 확인 | Spring Boot Actuator (헬스 체크, 주기 작업의 실행 기록), Micrometer (밀린 일의 지표) |
+| 주기 작업 | Spring `@Scheduled`, ShedLock 7.12 (한 번만 하면 되는 작업의 잠금) |
 | 감시 (로컬) | Prometheus 3 (지표 수집, 경보 규칙), Grafana 13 (그래프) |
 | 테스트 | JUnit 6, Testcontainers(PostgreSQL, RabbitMQ), MockMvc, mockito-kotlin |
 | 빌드·배포 | Gradle 9.7 (멀티 모듈, 버전 카탈로그, 컨벤션 플러그인), Docker, GitHub Actions, GHCR, AWS EC2·RDS·SSM |
@@ -439,7 +440,8 @@ curl "http://localhost:9080/actuator/metrics/backlog.oldest.age?tag=queue:outbox
 - 두 프로그램은 `:core`를 함께 담는다. 그래서 같은 환경변수가 필요하다. `worker-server`도 `JWT_SECRET`이 없으면 시작하지 않는다.
 - 두 프로그램 모두 시작할 때 Flyway를 실행한다. Flyway가 DB 잠금으로 한 번에 하나만 실행되게 한다.
 - `worker-server`에도 웹 서버가 뜬다. 헬스 체크와 운영 정보를 HTTP로 보여 주기 위해서다. Spring Security는 없다.
-- 주의: `worker-server`를 여러 개 띄우면 주기 작업이 프로그램마다 돈다. 지금의 주기 작업은 여러 번 돌아도 결과가 같다. 중복 실행은 아직 막지 않았다.
+- `worker-server`를 여러 개 띄우면 주기 작업이 프로그램마다 돈다. 한 번만 하면 되는 주기 작업은 잠금으로 한 프로그램만 실행한다.
+  [주기 작업: 종류마다 다른 장치](#주기-작업-종류마다-다른-장치)를 본다.
 - 한 컴퓨터에서 Gradle로 두 프로그램을 띄울 때는 한쪽의 포트를 바꾼다.
 
   ```bash
@@ -620,6 +622,51 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 회원 도메인은 다른 도메인을 모른다. 각 도메인이 `WithdrawnMemberDataCleaner`를 구현해 자기 데이터를 지운다 (의존성 역전).
 - 탈퇴 직후 남은 access 토큰은 `JwtAuthenticationFilter`가 거절한다.
 
+### 주기 작업: 종류마다 다른 장치
+
+`@Scheduled`는 프로그램마다 실행된다. 주기 작업을 담은 프로그램(`worker-server`, `all-in-one`)을 2개 띄우면 주기 작업도 2번 돈다.
+모든 주기 작업에 같은 장치를 쓰지 않는다. 작업의 종류에 따라 맞는 장치가 다르다.
+
+| 주기 작업 | 종류 | 장치 |
+|---|---|---|
+| 탈퇴 후처리 (5초), 보낼 편지함의 주기 전달 (10초) | 나눠서 하는 일 | 행을 나눠 갖는다 (`for update skip locked`). 프로그램을 늘리면 처리량이 는다 |
+| 밀린 일 세기 (15초) | 프로그램마다 해야 하는 일 | 없음. 센 값이 그 프로그램의 메모리에 있다 |
+| 더빙 점검 (30초), refresh 토큰 정리 (04:00), 보낼 편지함 정리 (04:30) | 한 번만 하면 되는 일 | 잠금 (ShedLock). 한 프로그램만 실행한다 |
+
+잠금은 `shedlock` 테이블의 행이다. 잠금 하나가 행 하나다.
+
+1. 주기가 되면 프로그램이 "잠금이 풀려 있으면 내가 잠근다"는 `UPDATE` 한 문장을 보낸다.
+2. 바뀐 행이 있으면 잠금을 잡은 것이다. 그 프로그램이 작업을 실행한다.
+3. 바뀐 행이 없으면 다른 프로그램이 쥐고 있다. 그 회차를 건너뛴다. 기다렸다가 실행하지 않는다.
+4. 작업이 끝나면 잠금을 푼다. 최소 시간이 남았으면 그 시간까지는 쥔다.
+
+| 잠금 이름 | 최대 시간 | 최소 시간 |
+|---|---|---|
+| `dubbing-stuck-job-check` | 2분 | 25초 |
+| `refresh-token-cleanup` | 1시간 | 5분 |
+| `outbox-cleanup` | 1시간 | 5분 |
+
+- 최대 시간: 실행 중에 프로그램이 멈춰도 이 시간이 지나면 잠금이 풀린다. 실제 실행 시간보다 훨씬 길게 잡는다.
+- 최소 시간: 작업이 금방 끝나도 이 시간 동안은 잠금을 쥔다. 쓰임이 작업마다 다르다.
+  - 정해진 시각에 도는 작업(04:00): 모든 프로그램이 같은 시각에 시작한다. 최소 시간은 프로그램 사이의 시계 차이를 덮는다.
+  - 간격으로 도는 작업(30초): 프로그램마다 시작한 시각이 달라서 박자가 어긋나 있다. A는 0초, B는 7초에 돈다.
+    둘은 겹치지 않으므로 잠금만으로는 둘 다 실행한다. 최소 시간을 주기보다 조금 짧게 잡아야 "주기마다 한 번"이 된다.
+- 잠금의 시각은 DB의 시계(UTC)로 잡는다. 프로그램마다 시계가 조금씩 다르기 때문이다.
+- 잠금은 "동시에 두 프로그램이 실행하지 않는다"만 보장한다. 그래서 잠금을 건 작업도 두 번 실행되어도 안전하게 유지한다.
+- ShedLock은 스케줄러가 아니라 잠금이다. 놓친 실행을 나중에 보충하지 않는다.
+  정리 중에 프로그램이 멈추면 다음 실행은 내일이다. 정리는 "기준 시각 이전을 모두 지운다"이므로 내일의 실행이 전부 처리한다.
+- 건너뛴 실행도 Actuator의 실행 기록에는 `SUCCESS`로 보인다. 누가 실제로 실행했는지는 `shedlock` 테이블로 본다.
+
+  ```sql
+  select name, locked_by, locked_at, lock_until from shedlock;   -- 시각은 UTC다
+  ```
+
+- 주의: `shedlock`의 행을 손으로 지우지 않는다. ShedLock은 행이 있다는 사실을 메모리에 기억한다.
+  행을 지우면 프로그램을 다시 시작할 때까지 그 잠금을 잡지 못한다. 잠금을 풀려면 `lock_until`을 과거로 바꾼다.
+- 잠금의 이름은 한 번 정하면 바꾸지 않는다. 배포 도중에 옛 프로그램과 새 프로그램이 다른 이름을 쓰면 둘 다 실행한다.
+- 잠금 선언(`@SchedulerLock`)은 `:worker`의 `~Scheduler` 메서드에만 붙인다. "어느 프로그램이 실행하는가"는 업무 규칙이 아니다.
+  `api-server`에는 ShedLock이 들어가지 않는다.
+
 ## DB 마이그레이션
 
 스키마는 Flyway가 관리한다. Hibernate는 엔티티와 DB가 일치하는지 검증만 한다 (`ddl-auto=validate`).
@@ -634,6 +681,7 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 | `V6__create_outbox_messages.sql` | 보낼 편지함(`outbox_messages`) |
 | `V7__dubbing_job_next_attempt_at.sql` | 더빙 작업의 다음 시도 시각(`next_attempt_at`) |
 | `V8__outbox_message_retry.sql` | 보낼 편지함 메시지의 실패 횟수와 다음 시도 시각(`attempts`, `next_attempt_at`) |
+| `V9__create_shedlock.sql` | 주기 작업의 잠금 테이블(`shedlock`). ShedLock이 정한 형식이다 |
 
 스키마를 바꾸는 절차:
 
@@ -663,6 +711,8 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 서비스가 보낸 메시지는 `outbox_messages`의 행으로 확인한다.
 - 주기 작업은 "언제 시작하는가"(`:worker`의 `~Scheduler`)와 "무엇을 하는가"(`:core`의 Service)가 다른 클래스에 있다.
   테스트는 일의 내용을 직접 부른다. 예: `AuthService.deleteExpiredRefreshTokens()`, `Outbox.deleteOldPublished()`.
+- 주기 작업의 잠금은 `SchedulerLockTest`가 검증한다. 이 테스트만 `~Scheduler`의 메서드를 부른다 (잠금은 메서드를 직접 불러도 걸린다).
+  프로그램 둘을 띄우는 대신 같은 메서드를 두 번 부르거나 여러 스레드로 함께 부른다. 잠금 시간이 지난 상황은 `lock_until`을 과거로 바꿔서 만든다.
 - 주의: `apps/all-in-one`의 테스트용 `application.properties`는 main의 `application.properties`를 대체한다.
   그래서 그 테스트는 모듈의 설정 파일(`*-defaults.properties`)도 읽지 않는다. 모듈의 설정 파일에 필수 속성을 추가하면 테스트용 파일에도 추가한다.
 

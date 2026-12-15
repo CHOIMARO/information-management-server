@@ -58,6 +58,20 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   기록은 마지막 실행 한 번뿐이고 서버마다 따로이며 재시작하면 사라진다.
   관리 포트에 기능을 추가할 때는 그 기능이 무엇을 보여 주는지 먼저 확인한다 (management.endpoints.web.exposure.include).
   검증은 `ActuatorTest` (두 포트를 실제로 띄운다: RANDOM_PORT. MockMvc에는 관리 포트가 없다).
+- 주기 작업의 잠금(ShedLock, `:worker`의 `common/config/SchedulerLockConfig`): 주기 작업을 담은 프로그램을 여러 개 띄우면 `@Scheduled`가 프로그램마다 돈다.
+  주기 작업의 종류마다 장치가 다르다.
+  나눠서 하는 일(WithdrawalTaskWorker.processNext, OutboxRelayScheduler.relayPending)은 행을 나눠 갖는다 (for update skip locked). 잠금을 걸지 않는다 (걸면 프로그램을 늘려도 처리량이 늘지 않는다).
+  프로그램마다 해야 하는 일(BacklogMetrics.sample)에도 걸지 않는다 (센 값이 그 프로그램의 메모리에 있다).
+  한 번만 하면 되는 일에만 `@SchedulerLock`을 붙인다: dubbing-stuck-job-check(최대 2분, 최소 25초), refresh-token-cleanup·outbox-cleanup(최대 1시간, 최소 5분).
+  잠금은 shedlock 테이블의 행이다 (V9). 잡은 프로그램만 실행하고 나머지는 그 회차를 건너뛴다 (기다리지 않는다). 건너뛴 실행도 Actuator의 실행 기록에는 SUCCESS다.
+  누가 실행했는지는 shedlock 테이블의 locked_by(호스트 이름), locked_at으로 본다. 그 테이블의 시각은 UTC다 (usingDbTime: DB의 시계).
+  최대 시간(lockAtMostFor)은 프로그램이 멈췄을 때 잠금이 풀리는 시간이다. 실제 실행 시간보다 훨씬 길게 잡는다.
+  최소 시간(lockAtLeastFor)은 작업이 금방 끝나도 잠금을 쥐는 시간이다. cron 작업은 프로그램 사이의 시계 차이를 덮으면 된다.
+  간격으로 도는 작업(fixedDelay)은 프로그램마다 박자가 어긋나 있어서, 최소 시간을 주기보다 조금 짧게 잡아야 "주기마다 한 번"이 된다. 주기를 바꾸면 최소 시간도 바꾼다.
+  잠금의 이름은 한 번 정하면 바꾸지 않는다. shedlock의 행을 손으로 지우지 않는다 (풀려면 lock_until을 과거로 바꾼다).
+  `@SchedulerLock`은 메서드를 직접 불러도 걸린다. 그래서 `~Scheduler`의 메서드에만 붙이고, 테스트는 일의 내용을 부른다.
+  잠금은 "동시에 두 프로그램이 실행하지 않는다"만 보장한다. 잠금을 건 작업도 두 번 실행되어도 안전하게 유지한다.
+  ShedLock은 `:worker`만 쓴다 (api-server에는 그 라이브러리가 없다. ApiServerTest가 확인한다). 검증은 `SchedulerLockTest`(잠금을 푸는 방법: lock_until을 과거로 update).
 - 밀린 일의 지표(`common/monitoring/`): DB를 큐로 쓰는 곳마다 밀린 일(접수했지만 끝나지 않은 일)을 지표로 낸다.
   backlog.size(밀린 일의 수), backlog.oldest.age(가장 오래 기다린 일이 기다린 시간, 초). 큐는 queue 태그로 구분한다
   (outbox, dubbing-jobs, withdrawal-tasks). 작업이 도는지가 아니라 결과를 본다. 기다린 시간이 계속 커지면 일이 밀리고 있다.
@@ -136,7 +150,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 |---|---|
 | `:core` | 실제로 일하는 코드. 엔티티, Service, 리포지토리, 외부 연동, `common`의 공용 요소, Flyway 파일 |
 | `:api` | 요청을 받는 코드. `*/presentation/`(컨트롤러, DTO), `common/presentation`, SecurityConfig, JwtAuthenticationFilter, OpenApiConfig |
-| `:worker` | 백그라운드 일을 시작하는 코드. DubbingJobWorker, DubbingStuckJobScheduler, WithdrawalTaskWorker, OutboxRelayScheduler, RefreshTokenCleanupScheduler, OutboxCleanupScheduler |
+| `:worker` | 백그라운드 일을 시작하는 코드. DubbingJobWorker, DubbingStuckJobScheduler, WithdrawalTaskWorker, OutboxRelayScheduler, RefreshTokenCleanupScheduler, OutboxCleanupScheduler, SchedulerLockConfig(주기 작업의 잠금) |
 | `:apps:api-server` | 실행 모듈. `:core` + `:api`. 요청을 받는 프로그램 |
 | `:apps:worker-server` | 실행 모듈. `:core` + `:worker`. 백그라운드 일을 하는 프로그램 (웹 서버는 헬스 체크와 Actuator용으로만 뜬다) |
 | `:apps:all-in-one` | 실행 모듈. `:core` + `:api` + `:worker`. 한 프로그램이 모든 일을 한다 (내 컴퓨터, 전체 흐름 테스트, CI의 이미지) |
@@ -149,7 +163,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   api-server와 worker-server는 서로를 부르지 않는다. DB의 행과 브로커의 메시지로만 이어진다.
   둘 다 `:core`를 담으므로 같은 환경변수가 필요하다 (worker-server도 JWT_SECRET이 없으면 시작하지 않는다).
   둘 다 시작할 때 Flyway를 실행한다. Flyway가 DB 잠금으로 한 번에 하나만 실행되게 한다.
-  worker-server를 여러 개 띄우면 주기 작업이 프로그램마다 돈다 (아직 막지 않았다).
+  worker-server를 여러 개 띄우면 주기 작업이 프로그램마다 돈다. 한 번만 하면 되는 주기 작업은 잠금으로 한 프로그램만 실행한다 (위 "주기 작업의 잠금").
 - 새 파일의 자리: 컨트롤러·DTO·웹 설정 → `:api`. `@RabbitListener`·`@Scheduled`로 일을 시작하는 클래스 → `:worker`. 그 밖 → `:core`.
   일의 내용(트랜잭션, 상태 변경)은 `:core`의 Service에 둔다. `:api`와 `:worker`는 그 Service를 부른다.
   `~Scheduler`(`:worker`)는 "언제 시작하는가"만 안다. `@Scheduled` 메서드는 일의 내용을 부르기만 한다 (`@Transactional`을 달지 않는다).
@@ -238,6 +252,8 @@ memo/
 - `@Scheduled` 메서드를 추가하면 `spring.task.scheduling.pool.size`도 함께 올린다. 그 값은 실행 모듈의 application.properties에 있다
   (그 프로그램의 주기 작업의 수와 같게 둔다. 지금 all-in-one 6, worker-server 6, api-server 1).
   올리지 않으면 주기 작업이 스레드를 두고 서로를 기다린다. 주기 작업의 목록은 `ActuatorTest`, `WorkerServerTest`, `ApiServerTest`가 고정한다.
+- `@Scheduled` 메서드를 추가할 때 그 작업의 종류를 먼저 정한다: 나눠서 하는 일(skip locked), 프로그램마다 해야 하는 일(장치 없음), 한 번만 하면 되는 일(`@SchedulerLock`).
+  잠금을 붙이거나 붙이지 않기로 했으면 `SchedulerLockTest`의 목록에 그 메서드를 추가한다.
 - 서버 검증 시 사용자가 IntelliJ에서 8080으로 서버를 띄워둔 경우가 많다. Claude가 검증용 서버를 띄울 때는 `JWT_SECRET=$(openssl rand -base64 48) ./gradlew :apps:all-in-one:bootRun --args='--server.port=8081 --management.server.port=9081'`(compose의 db가 떠 있어야 함) 또는 `JWT_SECRET=$(openssl rand -base64 48) APP_PORT=8082 APP_MANAGEMENT_PORT=9082 WORKER_MANAGEMENT_PORT=9083 docker compose up -d`를 사용하고, 검증 후 반드시 종료한다. 관리 포트도 바꿔야 한다 (사용자의 서버가 9080을 쓰고 있으면 검증용 서버가 시작하지 못한다).
 - API 수동 테스트 요청 모음: 프로젝트 루트 `memos.http`
 - 앱(CMP: Android·iOS) 연동 가이드: `docs/app-api-guide.md`(동작 규칙) + `docs/openapi.json`(형식). API를 바꾸면 둘 다 갱신한다.

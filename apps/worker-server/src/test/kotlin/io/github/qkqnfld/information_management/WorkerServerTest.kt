@@ -1,5 +1,8 @@
 package io.github.qkqnfld.information_management
 
+import io.github.qkqnfld.information_management.common.messaging.OutboxCleanupScheduler
+import io.github.qkqnfld.information_management.dubbing.application.DubbingStuckJobScheduler
+import io.github.qkqnfld.information_management.member.application.RefreshTokenCleanupScheduler
 import org.springframework.amqp.rabbit.listener.AbstractMessageListenerContainer
 import org.springframework.amqp.rabbit.listener.RabbitListenerEndpointRegistry
 import org.springframework.beans.factory.annotation.Autowired
@@ -8,6 +11,7 @@ import org.springframework.boot.test.web.server.LocalManagementPort
 import org.springframework.boot.test.web.server.LocalServerPort
 import org.springframework.context.ApplicationContext
 import org.springframework.core.env.Environment
+import org.springframework.jdbc.core.JdbcTemplate
 import org.springframework.web.bind.annotation.RestController
 import tools.jackson.databind.JsonNode
 import tools.jackson.databind.ObjectMapper
@@ -15,6 +19,7 @@ import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
+import javax.sql.DataSource
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -120,6 +125,19 @@ class WorkerServerTest {
         assertEquals(expected.size, targets.size, targets.toString())
         // 주기 작업을 추가하면 이 프로그램의 spring.task.scheduling.pool.size도 함께 올린다
         assertEquals(expected.size.toString(), environment.getProperty("spring.task.scheduling.pool.size"))
+    }
+
+    @Test
+    fun `한 번만 하면 되는 주기 작업은 잠금을 잡고 실행한다`() {
+        // 시작하는 쪽의 메서드를 한 번씩 부른다. 잠금이 걸려 있으면 shedlock 테이블에 그 이름의 행이 생긴다.
+        // 이 프로그램의 실제 설정으로 확인한다 (잠금 설정, 프록시, V9의 테이블).
+        applicationContext.getBean(RefreshTokenCleanupScheduler::class.java).deleteExpiredTokens()
+        applicationContext.getBean(OutboxCleanupScheduler::class.java).deleteOldPublishedMessages()
+        applicationContext.getBean(DubbingStuckJobScheduler::class.java).republishStuckJobs()
+
+        val names = JdbcTemplate(applicationContext.getBean(DataSource::class.java))
+            .queryForList("select name from shedlock order by name", String::class.java)
+        assertEquals(listOf("dubbing-stuck-job-check", "outbox-cleanup", "refresh-token-cleanup"), names)
     }
 
     @Test

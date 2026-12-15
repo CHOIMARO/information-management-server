@@ -8,4 +8,9 @@ plugins {
 
 dependencies {
 	implementation(project(":core"))
+
+	// 주기 작업의 잠금 (ShedLock). 한 번만 하면 되는 주기 작업을 한 프로그램만 실행하게 한다.
+	// 잠금을 쓰는 코드가 모두 이 모듈에 있다. 그래서 요청만 받는 프로그램(api-server)에는 이 라이브러리가 들어가지 않는다.
+	implementation(libs.shedlock.spring)
+	implementation(libs.shedlock.provider.jdbc.template)
 }
