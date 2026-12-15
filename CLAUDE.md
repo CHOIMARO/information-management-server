@@ -11,7 +11,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 ## 기술 스택
 
 - Kotlin 2.4 / Spring Boot 4.2 / Java 21 toolchain (foojay resolver가 JDK 자동 프로비저닝)
-- 빌드: `./gradlew build`, 실행: `./gradlew bootRun`
+- 빌드: `./gradlew build`(모든 모듈), 실행: `./gradlew :apps:all-in-one:bootRun` (모듈은 아래 "Gradle 모듈")
   (실행에는 환경변수 `JWT_SECRET`(32바이트 이상)이 필수. 기본값이 없어 빠지면 서버가 시작하지 않는다. 테스트는 test용 properties의 키를 쓴다)
 - DB: PostgreSQL 17. 로컬 개발은 `docker compose up -d db`(루트 compose.yaml, localhost:5432),
   앱까지 컨테이너로 돌리려면 `docker compose up -d --build` (호스트 포트는 `APP_PORT`로 변경 가능).
@@ -19,7 +19,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   클라우드 DB(RDS) 전환 가이드는 `docs/rds-setup.md`, EC2(서울) 생성·Docker 배포 가이드는 `docs/ec2-setup.md`
   (main push → CI가 테스트·이미지 빌드 후 AWS SSM Run Command로 개발 서버 컨테이너를 교체, OIDC 역할 사용, 설정은 7-1)
   (이미지는 amd64 전용 → t3 계열만, 컨테이너가 IAM 역할을 쓰려면 메타데이터 홉 제한 2).
-- 스키마는 Flyway가 관리한다 (`src/main/resources/db/migration/V*.sql`, `ddl-auto=validate`).
+- 스키마는 Flyway가 관리한다 (`core/src/main/resources/db/migration/V*.sql`, `ddl-auto=validate`).
   스키마 변경 = 엔티티 수정 + 다음 번호의 새 V파일 추가. 이미 적용된 V파일은 절대 수정하지 않는다
   (체크섬 불일치로 서버가 뜨지 않음). 기존 개발 DB는 baseline-version=4로 베이스라인 처리됨.
 - 인증: JWT access 토큰 1시간(무상태) + refresh 토큰 30일(DB에 SHA-256 해시로 저장, RefreshToken 엔티티). 설정은 `common/security/`.
@@ -75,8 +75,8 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   NaN은 Grafana에서 빈 값으로 온다. 대시보드는 그것을 "모름"으로 표시한다.
 - 메모/태그는 소유자(Memo.memberId, id 참조) 기반: 모든 조회/수정/삭제는 로그인 회원 범위로 한정되고,
   남의 메모 접근은 404로 존재를 숨긴다 (소유권 검사는 findByIdAndMemberId 쿼리에 포함).
-  통합 테스트는 @BeforeEach에서 TestMembers(src/test …/support)로 회원을 만들고 토큰을 얻는다. 테스트용 application.properties는
-  main을 '대체'하므로 main에 필수 속성을 추가하면 테스트 쪽에도 같이 추가해야 한다.
+  통합 테스트는 @BeforeEach에서 TestMembers(apps/all-in-one/src/test …/support)로 회원을 만들고 토큰을 얻는다. 테스트용 application.properties는
+  main을 '대체'하므로 main에 필수 속성을 추가하면 테스트 쪽에도 같이 추가해야 한다 (두 파일 모두 `apps/all-in-one`에 있다).
 - 더빙(dubbing 도메인): Typecast TTS(TtsClient 인터페이스 → TypecastTtsClient)로 AI 목소리(PresetVoice, 앱 목록 순서 = 선언 순서)와
   내 목소리(CustomVoice, 회원당 1개, 복제 동의 필수, 업체 voice_id는 앱에 노출 금지)를 합성한다.
   POST /dubbing-jobs는 202로 접수만 하고, 작업과 같은 트랜잭션으로 작업 id를 보낼 편지함에 저장한다 (Outbox.add, 아래 '메시지 발행').
@@ -117,7 +117,33 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 
 ## 아키텍처: 실용형 레이어드 (선택적 Facade)
 
-단일 Gradle 모듈. 기능(도메인) 단위로 최상위 패키지를 나누고, 각 도메인 안을 4개 레이어로 나눈다.
+코드를 나누는 기준은 두 가지다. Gradle 모듈은 "누가 일을 시작하는가"로 나눈다. 패키지는 기능(도메인)과 레이어로 나눈다.
+모듈이 달라도 패키지 이름은 같다 (예: `dubbing.application`은 `:core`에도 있고 `:worker`에도 있다).
+
+### Gradle 모듈
+
+| 모듈 | 담는 것 |
+|---|---|
+| `:core` | 실제로 일하는 코드. 엔티티, Service, 리포지토리, 외부 연동, `common`의 공용 요소, Flyway 파일 |
+| `:api` | 요청을 받는 코드. `*/presentation/`(컨트롤러, DTO), `common/presentation`, SecurityConfig, JwtAuthenticationFilter, OpenApiConfig |
+| `:worker` | 백그라운드 일을 시작하는 코드. DubbingJobWorker, WithdrawalTaskWorker, RefreshTokenCleanupScheduler, OutboxCleanupScheduler |
+| `:apps:all-in-one` | 실행 모듈. main 클래스와 application.properties만 있다. `:api`와 `:worker`를 모두 담아 실행 jar를 만든다 |
+
+- 의존 방향: 실행 모듈 → `:api`, `:worker` → `:core`. `:core`는 다른 모듈을 모른다. `:api`와 `:worker`는 서로를 모른다.
+  이 방향을 어기면 컴파일되지 않는다 (예: 컨트롤러가 작업 클래스를 쓴다, Service가 응답 DTO를 쓴다).
+- 모듈은 코드를 담는 단위다. 프로그램을 몇 개 띄우는지와는 다르다. 지금은 한 프로그램(all-in-one)이 요청도 받고 백그라운드 일도 한다.
+- 새 파일의 자리: 컨트롤러·DTO·웹 설정 → `:api`. `@RabbitListener`·`@Scheduled`로 일을 시작하는 클래스 → `:worker`. 그 밖 → `:core`.
+  일의 내용(트랜잭션, 상태 변경)은 `:core`의 Service에 둔다. `:api`와 `:worker`는 그 Service를 부른다.
+  OutboxRelay와 BacklogMetrics는 `@Scheduled`가 있지만 `:core`에 있다 (커밋 직후 전달과 지표는 어느 쪽에서 띄워도 필요하다).
+- 라이브러리 모듈(`:core`, `:api`, `:worker`)에는 main 클래스를 두지 않는다. `@SpringBootTest`가 main 클래스를 둘 찾으면 테스트가 실패한다.
+- 테스트의 자리: 서버를 띄우는 테스트(`@SpringBootTest`)는 `apps/all-in-one/src/test`, 서버를 띄우지 않는 단위 테스트는 `core/src/test`.
+- 빌드 설정: 라이브러리의 버전은 `gradle/libs.versions.toml`, 모듈이 함께 쓰는 설정은 `buildSrc/`(`server.library`, `server.application`),
+  모듈의 의존성은 그 모듈의 `build.gradle.kts`. `:core`의 의존성은 `api(...)`로 두면 `:api`·`:worker`의 코드에도 보이고,
+  `implementation(...)`으로 두면 `:core` 안에서만 보인다. Spring Security·Spring MVC·springdoc은 `:api`에만 둔다.
+
+### 패키지
+
+기능(도메인) 단위로 최상위 패키지를 나누고, 각 도메인 안을 4개 레이어로 나눈다.
 공용 요소는 `common/`에 둔다.
 
 ```
@@ -172,16 +198,17 @@ memo/
 
 ### 모듈 정책
 
-현재는 단일 모듈을 유지한다. 다음 신호가 나타나면 멀티모듈 전환을 검토한다:
-빌드 시간이 문제가 될 규모, 여러 bounded context 간 격리 필요, 협업 인원 증가.
-전환 전까지 경계 위반은 코드 리뷰(필요시 Konsist/ArchUnit 테스트)로 잡는다.
+모듈은 "누가 일을 시작하는가"로만 나눴다. `:core` 안은 도메인별 모듈로 나누지 않았다.
+그래서 `:core` 안의 도메인 경계(남의 리포지토리·엔티티 직접 접근 금지)는 컴파일러가 막지 않는다.
+그 경계 위반은 코드 리뷰(필요시 Konsist/ArchUnit 테스트)로 잡는다.
+실행 모듈은 `:apps:all-in-one` 하나다. 요청을 받는 프로그램과 백그라운드 일을 하는 프로그램을 따로 띄우려면 실행 모듈을 추가한다.
 
 ## 작업 규칙
 
 - 새 클래스/인터페이스/의존성이 필요하면 구현 전에 사용자에게 확인받는다.
 - `@Scheduled` 메서드를 추가하면 `spring.task.scheduling.pool.size`도 함께 올린다 (지금 6 = 주기 작업의 수).
   올리지 않으면 주기 작업이 스레드를 두고 서로를 기다린다.
-- 서버 검증 시 사용자가 IntelliJ에서 8080으로 서버를 띄워둔 경우가 많다. Claude가 검증용 서버를 띄울 때는 `JWT_SECRET=$(openssl rand -base64 48) ./gradlew bootRun --args='--server.port=8081 --management.server.port=9081'`(compose의 db가 떠 있어야 함) 또는 `JWT_SECRET=$(openssl rand -base64 48) APP_PORT=8082 APP_MANAGEMENT_PORT=9082 docker compose up -d`를 사용하고, 검증 후 반드시 종료한다. 관리 포트도 바꿔야 한다 (사용자의 서버가 9080을 쓰고 있으면 검증용 서버가 시작하지 못한다).
+- 서버 검증 시 사용자가 IntelliJ에서 8080으로 서버를 띄워둔 경우가 많다. Claude가 검증용 서버를 띄울 때는 `JWT_SECRET=$(openssl rand -base64 48) ./gradlew :apps:all-in-one:bootRun --args='--server.port=8081 --management.server.port=9081'`(compose의 db가 떠 있어야 함) 또는 `JWT_SECRET=$(openssl rand -base64 48) APP_PORT=8082 APP_MANAGEMENT_PORT=9082 docker compose up -d`를 사용하고, 검증 후 반드시 종료한다. 관리 포트도 바꿔야 한다 (사용자의 서버가 9080을 쓰고 있으면 검증용 서버가 시작하지 못한다).
 - API 수동 테스트 요청 모음: 프로젝트 루트 `memos.http`
 - 앱(CMP: Android·iOS) 연동 가이드: `docs/app-api-guide.md`(동작 규칙) + `docs/openapi.json`(형식). API를 바꾸면 둘 다 갱신한다.
 - API 문서: springdoc이 컨트롤러·DTO에서 자동 생성한다. 로컬 `http://localhost:8080/swagger-ui.html`.

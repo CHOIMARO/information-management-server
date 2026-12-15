@@ -1,11 +1,13 @@
 # 이미지 빌드 컨텍스트에서 제외할 것들.
 # .gitignore와 비슷한 역할 — 빌드에 불필요한 파일이 컨텍스트에 들어가면
 # 전송이 느려지고, 캐시가 불필요하게 깨지고, 로컬 상태가 이미지에 새어 들어간다.
-build/
-.gradle/
+# 모듈마다 build 폴더가 있다 (core/build, apps/all-in-one/build, buildSrc/build 등). **/ 로 모든 깊이를 제외한다.
+# 호스트에서 만든 jar가 컨텍스트에 들어가면 이미지 안에 jar가 두 개가 되어 COPY가 실패한다.
+**/build/
+**/.gradle/
 .git/
 .idea/
-.kotlin/
+**/.kotlin/
 data/
 docs/
 *.md

@@ -71,7 +71,7 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 | 상태 확인 | Spring Boot Actuator (헬스 체크, 주기 작업의 실행 기록), Micrometer (밀린 일의 지표) |
 | 감시 (로컬) | Prometheus 3 (지표 수집, 경보 규칙), Grafana 13 (그래프) |
 | 테스트 | JUnit 6, Testcontainers(PostgreSQL, RabbitMQ), MockMvc, mockito-kotlin |
-| 빌드·배포 | Gradle 9.7, Docker, GitHub Actions, GHCR, AWS EC2·RDS·SSM |
+| 빌드·배포 | Gradle 9.7 (멀티 모듈, 버전 카탈로그, 컨벤션 플러그인), Docker, GitHub Actions, GHCR, AWS EC2·RDS·SSM |
 
 ## 빠른 시작
 
@@ -98,7 +98,7 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 3. 서버를 실행한다. `JWT_SECRET`은 필수다.
 
    ```bash
-   JWT_SECRET=$(openssl rand -base64 48) ./gradlew bootRun
+   JWT_SECRET=$(openssl rand -base64 48) ./gradlew :apps:all-in-one:bootRun
    ```
 
 4. 공개 API로 동작을 확인한다. `200`과 목소리 목록이 오면 정상이다.
@@ -365,17 +365,45 @@ curl "http://localhost:9080/actuator/metrics/backlog.oldest.age?tag=queue:outbox
 
 ## 아키텍처
 
-단일 Gradle 모듈이다. 기능(도메인) 단위로 최상위 패키지를 나누고, 각 도메인 안을 4개 레이어로 나눈다.
+코드를 나누는 기준은 두 가지다.
+
+- Gradle 모듈은 "누가 일을 시작하는가"로 나눈다.
+- 패키지는 기능(도메인)과 레이어로 나눈다.
+
+### Gradle 모듈
+
+| 모듈 | 종류 | 담는 것 |
+|---|---|---|
+| `:core` | 라이브러리 | 실제로 일하는 코드. 엔티티, Service, 리포지토리, 외부 연동, 공용 요소, Flyway 파일 |
+| `:api` | 라이브러리 | 요청을 받는 코드. 컨트롤러와 DTO, 오류 응답, 로그인 검사(Spring Security), API 문서 |
+| `:worker` | 라이브러리 | 백그라운드 일을 시작하는 코드. 메시지 리스너, 주기 작업 |
+| `:apps:all-in-one` | 실행 | main 클래스와 설정 파일. `:api`와 `:worker`를 모두 담아 실행 jar를 만든다 |
+
+```
+:apps:all-in-one ──┬──▶ :api ──────┐
+                   └──▶ :worker ───┴──▶ :core
+```
+
+- `:core`는 다른 모듈을 모른다. `:api`와 `:worker`는 서로를 모른다. 이 방향을 어기면 컴파일되지 않는다.
+- `:api`와 `:worker`는 DB의 행과 브로커의 메시지로만 이어진다. 한쪽이 다른 쪽의 코드를 부르지 않는다.
+- 일의 내용(트랜잭션, 상태 변경)은 `:core`의 Service에 있다. `:api`와 `:worker`는 그 Service를 부른다.
+- Spring Security, Spring MVC, springdoc은 `:api`에만 있다. `:core`와 `:worker`의 코드는 그 라이브러리를 쓸 수 없다.
+- 모듈은 코드를 담는 단위다. 프로그램을 몇 개 띄우는지와는 다르다. 지금은 한 프로그램(`all-in-one`)이 요청도 받고 백그라운드 일도 한다.
+- 라이브러리의 버전은 [gradle/libs.versions.toml](gradle/libs.versions.toml)에 있다. 모듈이 함께 쓰는 빌드 설정은 [buildSrc](buildSrc)에 있다.
+
+### 패키지
+
+기능(도메인) 단위로 최상위 패키지를 나누고, 각 도메인 안을 4개 레이어로 나눈다. 모듈이 달라도 패키지 이름은 같다.
 
 ```
 io.github.qkqnfld.information_management
 ├── common/
-│   ├── config/           # OpenAPI, S3, JDSL 설정
+│   ├── config/           # S3, JDSL 설정 (:core) · OpenAPI 설정 (:api)
 │   ├── exception/        # 도메인 예외의 공통 부모 (NotFoundException 등)
 │   ├── messaging/        # MessagePublisher(브로커 발행), Outbox·OutboxRelay(아웃박스 패턴)
 │   ├── monitoring/       # BacklogSource(밀린 일을 세는 계약), BacklogMetrics(지표로 내보내기)
-│   ├── presentation/     # ErrorResponse, PageResponse, GlobalExceptionHandler
-│   └── security/         # SecurityConfig, JWT 필터·발급, TokenCipher
+│   ├── presentation/     # ErrorResponse, PageResponse, GlobalExceptionHandler (:api)
+│   └── security/         # JWT 발급, TokenCipher (:core) · SecurityConfig, JWT 필터 (:api)
 ├── member/               # 인증, 회원, 탈퇴
 ├── dubbing/              # 목소리, 더빙 작업
 └── memo/                 # 메모, 태그 (제거 예정)
@@ -383,12 +411,13 @@ io.github.qkqnfld.information_management
 
 각 도메인의 레이어:
 
-| 레이어 | 내용 |
-|---|---|
-| `presentation` | `~Controller`, `~Request`·`~Response` DTO |
-| `application` | `~Service`(트랜잭션 경계), 필요할 때만 `~Facade`, Worker, 스케줄러 |
-| `domain` | `@Entity`, enum, 도메인 예외 |
-| `infrastructure` | Spring Data 리포지토리, 외부 API 클라이언트, 큐 선언(`DubbingQueueConfig`) |
+| 레이어 | 내용 | 모듈 |
+|---|---|---|
+| `presentation` | `~Controller`, `~Request`·`~Response` DTO | `:api` |
+| `application` | `~Service`(트랜잭션 경계), 필요할 때만 `~Facade` | `:core` |
+| `application` | Worker, 스케줄러 (일을 시작하는 클래스) | `:worker` |
+| `domain` | `@Entity`, enum, 도메인 예외 | `:core` |
+| `infrastructure` | Spring Data 리포지토리, 외부 API 클라이언트, 큐 선언(`DubbingQueueConfig`) | `:core` |
 
 ### 의존성 규칙
 
@@ -553,7 +582,7 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 스키마를 바꾸는 절차:
 
 1. 엔티티를 수정한다.
-2. 다음 번호의 새 파일을 `src/main/resources/db/migration/`에 추가한다.
+2. 다음 번호의 새 파일을 `core/src/main/resources/db/migration/`에 추가한다.
 
 - 주의: 이미 적용된 V 파일은 수정하지 않는다. 체크섬이 달라져 서버가 시작하지 않는다.
 
@@ -564,6 +593,7 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 ```
 
 - **Docker가 필요하다.** Testcontainers가 PostgreSQL 17 컨테이너를 자동으로 띄운다.
+- 서버를 띄우는 테스트(`@SpringBootTest`)는 `apps/all-in-one`에 있다. 서버를 띄우지 않는 단위 테스트는 `core`에 있다.
 - 브로커를 거치는 흐름은 `DubbingJobMessagingTest`가 RabbitMQ 컨테이너(Testcontainers)로 검증한다.
 - 운영과 같은 DB로 테스트한다. DB 방언 차이로 생기는 오류를 미리 잡는다.
 - API 테스트는 `@SpringBootTest` + MockMvc로 HTTP 요청부터 DB까지 통과시킨다.
@@ -574,6 +604,7 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 더빙은 리스너의 자동 시작과 전달자를 끄고, 테스트가 `onJobMessage()`와 `OutboxRelay.relay()`를 직접 호출한다.
 - 서비스가 보낸 메시지는 `outbox_messages`의 행으로 확인한다.
 - 주의: 테스트용 `application.properties`는 main의 파일을 대체한다. main에 필수 속성을 추가하면 테스트 쪽에도 추가한다.
+  두 파일 모두 `apps/all-in-one`에 있다.
 
 ## CI와 배포
 
