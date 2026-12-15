@@ -705,6 +705,7 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 | `V7__dubbing_job_next_attempt_at.sql` | 더빙 작업의 다음 시도 시각(`next_attempt_at`) |
 | `V8__outbox_message_retry.sql` | 보낼 편지함 메시지의 실패 횟수와 다음 시도 시각(`attempts`, `next_attempt_at`) |
 | `V9__create_shedlock.sql` | 주기 작업의 잠금 테이블(`shedlock`). ShedLock이 정한 형식이다 |
+| `V10__cleanup_indexes.sql` | 정리 작업이 지울 행을 찾는 인덱스 (`refresh_tokens.expires_at`, `outbox_messages.published_at`) |
 
 스키마를 바꾸는 절차:
 
