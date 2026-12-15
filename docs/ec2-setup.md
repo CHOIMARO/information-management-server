@@ -176,6 +176,10 @@ docker logs -f magic-editor-server      # Ctrl+C로 로그 보기만 멈춘다 (
 ```
 
 - `-p 80:8080`: EC2의 80번 포트로 들어온 요청을 컨테이너의 8080번 포트(Spring)로 넘긴다.
+- 관리 포트(9080, 운영 정보)는 내보내지 않는다. 그래서 컨테이너 밖에서는 운영 정보를 볼 수 없다.
+  주의: 보안 그룹에서 9080을 열지 않는다. 관리 포트는 로그인 없이 운영 정보를 보여 준다.
+  EC2 안에서 운영 정보를 보려면 `-p 127.0.0.1:9080:9080 -e MANAGEMENT_SERVER_ADDRESS=0.0.0.0`을 추가한다.
+  그 뒤 EC2 안에서 `curl http://localhost:9080/actuator/scheduledtasks`를 실행한다 (README의 "서버 상태 확인").
 - `--restart unless-stopped`: 앱이 죽거나 EC2가 재부팅되면 Docker가 컨테이너를 다시 시작한다. `docker stop`으로 직접 멈춘 경우만 예외다.
 - 로그에 Flyway 마이그레이션 적용 줄과 `Started InformationManagementApplication`이 보이면 정상이다.
 

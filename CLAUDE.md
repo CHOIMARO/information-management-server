@@ -25,7 +25,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 - 인증: JWT access 토큰 1시간(무상태) + refresh 토큰 30일(DB에 SHA-256 해시로 저장, RefreshToken 엔티티). 설정은 `common/security/`.
   재발급 = POST /auth/refresh: refresh 토큰 교체(rotation). 새 refresh를 주고 만료를 다시 30일로 잡는다.
   같은 로그인의 토큰은 familyId로 묶고, 교체된 토큰은 1분(jwt.refresh-reuse-grace-seconds)만 다시 받는다.
-  그 뒤 재사용되면 묶음 전체 삭제 + 401 (noRollbackFor로 삭제를 커밋). 로그아웃 = 묶음 삭제. permitAll: /auth/**, GET /dubbing-options, GET /actuator/health/**(헬스 체크, 아래).
+  그 뒤 재사용되면 묶음 전체 삭제 + 401 (noRollbackFor로 삭제를 커밋). 로그아웃 = 묶음 삭제. permitAll: /auth/**, GET /dubbing-options, GET /livez·/readyz(헬스 체크, 아래).
   나머지는 `Authorization: Bearer <access>` 필수. JwtAuthenticationFilter는 토큰의 회원이 아직 있는지도
   확인한다(ActiveMemberChecker, 탈퇴 직후 남은 access 토큰 거절).
   만료 refresh는 매일 04시 @Scheduled 배치(RefreshTokenCleanupScheduler)가 정리한다.
@@ -43,11 +43,36 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   withdrawal_tasks에 후처리(카카오 연결 끊기, Apple 토큰 취소, 도메인별 데이터 정리)를 등록하면
   WithdrawalTaskWorker(@Scheduled, DB 큐, 지수 백오프 재시도)가 처리한다. 다른 도메인은
   member의 WithdrawnMemberDataCleaner를 구현해 자기 데이터를 지운다 (DubbingDataCleaner, MemoDataCleaner).
-- 서버 상태 확인(Actuator): HTTP로 여는 기능은 health 하나다 (permitAll, 응답은 상태만: show-details=never).
-  `/actuator/health/liveness`(프로세스가 살아 있는가), `/actuator/health/readiness`(요청을 받을 수 있는가. 로드밸런서·배포용),
-  `/actuator/health`(DB·브로커·디스크까지. 감시용). 브로커가 내려가면 `/actuator/health`는 503이다. 그래서 로드밸런서에 쓰지 않는다.
-  readiness에는 DB·브로커를 넣지 않는다 (모든 서버가 함께 쓰는 시스템 때문에 모든 서버가 동시에 빠지는 것을 막는다).
-  Actuator 기능을 더 열 때는 누가 볼 수 있는지 먼저 정한다. 검증은 `ActuatorHealthTest`.
+- 서버 상태 확인(Actuator): 서버는 포트를 두 개 연다. 공개 포트(8080)는 API, 관리 포트(9080, management.server.port)는 운영 정보다.
+  관리 포트는 127.0.0.1에서 온 접속만 받는다 (management.server.address. 컨테이너는 MANAGEMENT_SERVER_ADDRESS=0.0.0.0 + 호스트의 127.0.0.1로만 내보내기).
+  관리 포트는 로그인 없이 보여 준다 (SecurityConfig의 EndpointRequest.toAnyEndpoint()). 그 포트를 인터넷에 열지 않는 것이 보호 장치다.
+  그래서 두 포트가 같으면 SecurityConfig가 서버 시작을 막는다.
+  관리 포트: `/actuator/health`(DB·브로커·디스크까지 부품별 상태. 감시용), `/actuator/scheduledtasks`(주기 작업의 마지막 실행 시각·성공 여부·다음 실행 시각),
+  `/actuator/metrics/{이름}`(지표. 아래 "밀린 일의 지표"), `/actuator/prometheus`(모든 지표를 Prometheus 형식으로. 아래 "지표 모으기와 경보").
+  공개 포트: `/livez`(프로세스가 살아 있는가), `/readyz`(요청을 받을 수 있는가. 로드밸런서·배포용). 응답은 상태만이다.
+  브로커가 내려가면 `/actuator/health`는 503이다. 그래서 로드밸런서에 쓰지 않는다.
+  `/readyz`에는 DB·브로커를 넣지 않는다 (모든 서버가 함께 쓰는 시스템 때문에 모든 서버가 동시에 빠지는 것을 막는다).
+  실행 기록의 SUCCESS는 "예외를 밖으로 던지지 않았다"는 뜻이다 (OutboxRelay는 DB 장애를 직접 잡으므로 그때도 SUCCESS다).
+  기록은 마지막 실행 한 번뿐이고 서버마다 따로이며 재시작하면 사라진다.
+  관리 포트에 기능을 추가할 때는 그 기능이 무엇을 보여 주는지 먼저 확인한다 (management.endpoints.web.exposure.include).
+  검증은 `ActuatorTest` (두 포트를 실제로 띄운다: RANDOM_PORT. MockMvc에는 관리 포트가 없다).
+- 밀린 일의 지표(`common/monitoring/`): DB를 큐로 쓰는 곳마다 밀린 일(접수했지만 끝나지 않은 일)을 지표로 낸다.
+  backlog.size(밀린 일의 수), backlog.oldest.age(가장 오래 기다린 일이 기다린 시간, 초). 큐는 queue 태그로 구분한다
+  (outbox, dubbing-jobs, withdrawal-tasks). 작업이 도는지가 아니라 결과를 본다. 기다린 시간이 계속 커지면 일이 밀리고 있다.
+  각 도메인이 BacklogSource(common의 인터페이스)를 구현해 자기 큐를 센다 (OutboxBacklog, DubbingJobBacklog, WithdrawalTaskBacklog).
+  의존 방향은 도메인 → common이다. 큐를 새로 만들면 구현을 하나 추가한다. queue 이름은 한 번 정하면 바꾸지 않는다.
+  BacklogMetrics가 15초마다 세어 두고(@Scheduled), 지표를 읽을 때는 메모리의 값만 읽는다 (DB가 느려도 지표는 읽힌다).
+  값을 모르면 NaN이다 (0과 구분한다): 아직 세지 않았다, 세지 못했다, 센 뒤 1분이 지났다 (monitoring.backlog.max-staleness-ms).
+  FAILED가 된 일은 세지 않는다. 테스트는 BacklogMetrics.sample()을 직접 부른다 (`BacklogMetricsTest`).
+- 지표 모으기와 경보(로컬, `monitoring/`): `docker compose up -d prometheus grafana`로 띄우고 `docker compose rm -sf prometheus grafana`로 지운다.
+  profile(monitoring)이 있어서 `docker compose up -d`에는 들어가지 않는다. 두 화면(Grafana 3000, Prometheus 9090)은 로그인이 없어서 127.0.0.1에만 연다.
+  Prometheus가 15초마다 `host.docker.internal:9080/actuator/prometheus`를 읽는다 (Docker Desktop. 서버의 관리 포트가 9080이어야 한다).
+  경보 규칙은 `monitoring/prometheus/alerts.yml`: ServerDown(지표를 1분 넘게 읽지 못함), BacklogStalled(기다린 시간 10분 초과가 1분 이어짐. 모든 큐),
+  BacklogUnknown(값이 2분 넘게 NaN). 알림은 보내지 않는다 (Alertmanager 없음). 규칙을 고치면 규칙 테스트를 돌린다:
+  `docker run --rm -v "$PWD/monitoring/prometheus:/etc/prometheus:ro" --entrypoint promtool prom/prometheus:v3 test rules /etc/prometheus/alerts.test.yml`
+  경보 규칙은 지표의 Prometheus 이름(backlog_size, backlog_oldest_age_seconds)과 queue 라벨에 기댄다. 그 이름은 `ActuatorTest`가 고정한다.
+  Grafana(13.4)는 로그인을 꺼서 보기만 한다. 데이터 소스와 대시보드는 `monitoring/grafana/`의 파일이 기준이다 (30초마다 다시 읽는다).
+  NaN은 Grafana에서 빈 값으로 온다. 대시보드는 그것을 "모름"으로 표시한다.
 - 메모/태그는 소유자(Memo.memberId, id 참조) 기반: 모든 조회/수정/삭제는 로그인 회원 범위로 한정되고,
   남의 메모 접근은 404로 존재를 숨긴다 (소유권 검사는 findByIdAndMemberId 쿼리에 포함).
   통합 테스트는 @BeforeEach에서 TestMembers(src/test …/support)로 회원을 만들고 토큰을 얻는다. 테스트용 application.properties는
@@ -99,6 +124,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 common/
 ├── exception/        # NotFoundException 등 도메인 예외의 공통 부모
 ├── messaging/        # MessagePublisher(브로커 발행), Outbox·OutboxRelay(아웃박스 패턴)
+├── monitoring/       # BacklogSource(밀린 일을 세는 계약), BacklogMetrics(지표로 내보내기)
 └── presentation/     # ErrorResponse, GlobalExceptionHandler (횡단 관심사)
 memo/
 ├── presentation/     # ~Controller, ~Request/~Response DTO
@@ -153,9 +179,9 @@ memo/
 ## 작업 규칙
 
 - 새 클래스/인터페이스/의존성이 필요하면 구현 전에 사용자에게 확인받는다.
-- `@Scheduled` 메서드를 추가하면 `spring.task.scheduling.pool.size`도 함께 올린다 (지금 5 = 주기 작업의 수).
+- `@Scheduled` 메서드를 추가하면 `spring.task.scheduling.pool.size`도 함께 올린다 (지금 6 = 주기 작업의 수).
   올리지 않으면 주기 작업이 스레드를 두고 서로를 기다린다.
-- 서버 검증 시 사용자가 IntelliJ에서 8080으로 서버를 띄워둔 경우가 많다. Claude가 검증용 서버를 띄울 때는 `JWT_SECRET=$(openssl rand -base64 48) ./gradlew bootRun --args='--server.port=8081'`(compose의 db가 떠 있어야 함) 또는 `JWT_SECRET=$(openssl rand -base64 48) APP_PORT=8082 docker compose up -d`를 사용하고, 검증 후 반드시 종료한다.
+- 서버 검증 시 사용자가 IntelliJ에서 8080으로 서버를 띄워둔 경우가 많다. Claude가 검증용 서버를 띄울 때는 `JWT_SECRET=$(openssl rand -base64 48) ./gradlew bootRun --args='--server.port=8081 --management.server.port=9081'`(compose의 db가 떠 있어야 함) 또는 `JWT_SECRET=$(openssl rand -base64 48) APP_PORT=8082 APP_MANAGEMENT_PORT=9082 docker compose up -d`를 사용하고, 검증 후 반드시 종료한다. 관리 포트도 바꿔야 한다 (사용자의 서버가 9080을 쓰고 있으면 검증용 서버가 시작하지 못한다).
 - API 수동 테스트 요청 모음: 프로젝트 루트 `memos.http`
 - 앱(CMP: Android·iOS) 연동 가이드: `docs/app-api-guide.md`(동작 규칙) + `docs/openapi.json`(형식). API를 바꾸면 둘 다 갱신한다.
 - API 문서: springdoc이 컨트롤러·DTO에서 자동 생성한다. 로컬 `http://localhost:8080/swagger-ui.html`.

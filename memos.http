@@ -279,3 +279,32 @@ Authorization: Bearer {{token}}
 ### 없는 메모 조회 → 404 MEMO_NOT_FOUND
 GET http://localhost:8080/memos/999999
 Authorization: Bearer {{token}}
+
+### ============ 서버 상태 확인 (앱은 쓰지 않는다) ============
+### 공개 포트(8080)의 헬스 체크. 로그인이 필요 없다. 응답은 상태(UP, DOWN)뿐이다.
+
+### 요청을 받을 수 있는가 (로드밸런서와 배포 스크립트가 쓴다)
+GET http://localhost:8080/readyz
+
+### 서버 프로세스가 살아 있는가
+GET http://localhost:8080/livez
+
+### 관리 포트(9080)의 운영 정보. 이 컴퓨터 안에서만 접속할 수 있다.
+
+### 부품별 상태 (DB, 브로커, 디스크)
+GET http://localhost:9080/actuator/health
+
+### 주기 작업마다 마지막 실행 시각, 성공 여부, 다음 실행 시각 (시각은 UTC)
+GET http://localhost:9080/actuator/scheduledtasks
+
+### 지표 이름의 목록
+GET http://localhost:9080/actuator/metrics
+
+### 보낼 편지함: 가장 오래 기다린 메시지가 기다린 시간 (초). queue = outbox, dubbing-jobs, withdrawal-tasks
+GET http://localhost:9080/actuator/metrics/backlog.oldest.age?tag=queue:outbox
+
+### 더빙: 끝나지 않은 작업의 수
+GET http://localhost:9080/actuator/metrics/backlog.size?tag=queue:dubbing-jobs
+
+### 모든 지표를 Prometheus가 읽는 형식으로 (Prometheus가 15초마다 읽는 주소)
+GET http://localhost:9080/actuator/prometheus

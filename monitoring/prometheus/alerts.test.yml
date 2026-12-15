@@ -1,0 +1,127 @@
+# 경보 규칙(alerts.yml)의 테스트. 가짜 값을 넣고 "이 시각에 이 경보가 울리는가"를 확인한다.
+# 서버도 Prometheus도 띄우지 않는다. promtool이 규칙만 계산한다.
+#
+# 실행:
+#   docker run --rm -v "$PWD/monitoring/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+#     prom/prometheus:v3 test rules /etc/prometheus/alerts.test.yml
+#
+# values 표기: 'a+bxn'은 a에서 시작해서 b씩 n번 늘린 값이다. 'axn'은 a를 n번 더 반복한다. 값 하나가 interval(15초)이다.
+# NaN은 반복 표기(NaNx20)를 쓸 수 없다. 그래서 하나씩 적는다.
+
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 15s
+
+tests:
+  - name: 가장 오래 기다린 일이 10분을 넘으면 그 큐의 경보만 울린다
+    interval: 15s
+    input_series:
+      # 보낼 편지함: 메시지 하나가 계속 나가지 못한다. 기다린 시간이 15초마다 15초씩 자란다.
+      - series: 'backlog_oldest_age_seconds{job="server", instance="a:9080", queue="outbox"}'
+        values: '0+15x80'
+      # 더빙: 밀린 일이 없다
+      - series: 'backlog_oldest_age_seconds{job="server", instance="a:9080", queue="dubbing-jobs"}'
+        values: '0x80'
+    alert_rule_test:
+      # 10분: 기다린 시간이 정확히 600초다. 넘지 않았다
+      - eval_time: 10m
+        alertname: BacklogStalled
+        exp_alerts: []
+      # 11분: 600초를 넘었지만 아직 1분이 이어지지 않았다 (대기)
+      - eval_time: 11m
+        alertname: BacklogStalled
+        exp_alerts: []
+      # 12분: 울린다. 밀린 일이 없는 더빙은 울리지 않는다
+      - eval_time: 12m
+        alertname: BacklogStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              queue: outbox
+            exp_annotations:
+              summary: "outbox: 일이 밀리고 있다"
+              description: "가장 오래 기다린 일이 12m 0s 동안 끝나지 않았다."
+
+  - name: 서버가 여러 대여도 큐마다 경보는 하나다
+    interval: 15s
+    input_series:
+      - series: 'backlog_oldest_age_seconds{job="server", instance="a:9080", queue="outbox"}'
+        values: '900x20'
+      - series: 'backlog_oldest_age_seconds{job="server", instance="b:9080", queue="outbox"}'
+        values: '900x20'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: BacklogStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              queue: outbox
+            exp_annotations:
+              summary: "outbox: 일이 밀리고 있다"
+              description: "가장 오래 기다린 일이 15m 0s 동안 끝나지 않았다."
+
+  - name: 값을 모르면 밀림 경보는 울리지 않고 모름 경보가 울린다
+    interval: 15s
+    input_series:
+      # 처음 1분은 정상, 그 뒤로는 서버가 세지 못한다 (NaN)
+      - series: 'backlog_size{job="server", instance="a:9080", queue="outbox"}'
+        values: '0x4 NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN'
+      - series: 'backlog_oldest_age_seconds{job="server", instance="a:9080", queue="outbox"}'
+        values: '0x4 NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN'
+    alert_rule_test:
+      # 1분: 아직 정상이다
+      - eval_time: 1m
+        alertname: BacklogUnknown
+        exp_alerts: []
+      # 2분: NaN이 된 지 1분이다. 아직 2분이 이어지지 않았다
+      - eval_time: 2m
+        alertname: BacklogUnknown
+        exp_alerts: []
+      # 4분: 울린다
+      - eval_time: 4m
+        alertname: BacklogUnknown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              queue: outbox
+            exp_annotations:
+              summary: "outbox: 밀린 일을 세지 못하고 있다"
+              description: "서버가 2분 넘게 이 큐를 세지 못했다. DB에 접속할 수 있는지 확인한다."
+      # NaN은 10분 기준과 비교해도 거짓이다. 밀림 경보는 울리지 않는다
+      - eval_time: 4m
+        alertname: BacklogStalled
+        exp_alerts: []
+
+  - name: 서버 한 대라도 값을 알면 모름 경보는 울리지 않는다
+    interval: 15s
+    input_series:
+      - series: 'backlog_size{job="server", instance="a:9080", queue="outbox"}'
+        values: 'NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN NaN'
+      - series: 'backlog_size{job="server", instance="b:9080", queue="outbox"}'
+        values: '3x20'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: BacklogUnknown
+        exp_alerts: []
+
+  - name: 서버의 지표를 1분 넘게 읽지 못하면 경보가 울린다
+    interval: 15s
+    input_series:
+      # 처음 1분은 읽힌다(1). 그 뒤로는 읽히지 않는다(0)
+      - series: 'up{job="server", instance="a:9080"}'
+        values: '1x4 0x20'
+    alert_rule_test:
+      - eval_time: 1m30s
+        alertname: ServerDown
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: ServerDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: server
+              instance: a:9080
+            exp_annotations:
+              summary: "서버의 지표를 읽을 수 없다"
+              description: "Prometheus가 a:9080의 지표를 1분 넘게 읽지 못했다."

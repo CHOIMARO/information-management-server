@@ -2,6 +2,7 @@
 #   전체 실행:     docker compose up -d --build
 #   DB만 실행:     docker compose up -d db         (IntelliJ에서 앱을 직접 돌릴 때)
 #   브로커만 실행: docker compose up -d rabbitmq   (IntelliJ에서 앱을 직접 돌릴 때. 더빙 작업을 처리하는 데 필요하다)
+#   감시 도구 실행: docker compose up -d prometheus grafana   (지표를 모으고 그래프와 경보를 본다. 아래 prometheus 참고)
 #   중지:          docker compose down             (DB 데이터는 volume에 남는다. 브로커의 큐와 메시지는 사라진다)
 #   데이터 초기화: docker compose down -v
 services:
@@ -55,7 +56,13 @@ services:
     ports:
       # APP_PORT 환경변수로 호스트 포트를 바꿀 수 있다 (기본 8080). 예: APP_PORT=8082 docker compose up
       - "${APP_PORT:-8080}:8080"
+      # 관리 포트(운영 정보, Actuator). 127.0.0.1을 붙여서 이 컴퓨터 안에서 온 접속만 받는다.
+      # APP_MANAGEMENT_PORT 환경변수로 호스트 포트를 바꿀 수 있다 (기본 9080).
+      - "127.0.0.1:${APP_MANAGEMENT_PORT:-9080}:9080"
     environment:
+      # 관리 포트가 컨테이너 밖에서 온 접속을 받게 한다. 기본값(127.0.0.1)은 컨테이너 자신의 접속만 받는다.
+      # 그 값으로는 위의 ports로 내보내도 접속할 수 없다. 호스트 쪽은 위의 ports가 127.0.0.1로 제한한다.
+      MANAGEMENT_SERVER_ADDRESS: 0.0.0.0
       # 컨테이너 안에서 db는 localhost가 아니라 서비스 이름(db)으로 접근한다 (compose 내부 DNS)
       SPRING_DATASOURCE_URL: jdbc:postgresql://db:5432/memodb
       # 브로커도 서비스 이름(rabbitmq)으로 접근한다. 이 값이 없으면 앱은 localhost(앱 컨테이너 자신)로 접속을 시도한다.
@@ -89,6 +96,56 @@ services:
         # 브로커가 접속을 받을 수 있을 때까지 앱 시작을 미룬다.
         # 브로커 없이도 앱은 시작한다. 하지만 브로커가 뜰 때까지 리스너와 전달자가 접속에 실패한다.
         condition: service_healthy
+
+  # ===== 감시 도구 (로컬 개발용): 지표를 모으고, 경보를 판단하고, 그래프로 보여 준다 =====
+  #   실행: docker compose up -d prometheus grafana
+  #   중지와 삭제: docker compose rm -sf prometheus grafana   (모은 값도 함께 사라진다)
+  #   화면: Grafana http://localhost:3000 (그래프), Prometheus http://localhost:9090/alerts (경보의 상태)
+  #
+  # profiles: 'docker compose up -d'와 'docker compose up -d --build'는 이 둘을 띄우지 않는다.
+  # 서버가 동작하는 데 필요하지 않기 때문이다. 위의 명령처럼 이름을 적어서 띄운다.
+  #
+  # 주의: 두 화면 모두 로그인이 없다. 그래서 포트를 이 컴퓨터(127.0.0.1)에만 연다. 밖으로 열지 않는다.
+  prometheus:
+    # 서버의 관리 포트(/actuator/prometheus)를 15초마다 읽어서 값을 시간순으로 쌓는다.
+    # 쌓은 값으로 경보 규칙을 계산한다. 설정은 monitoring/prometheus/ 에 있다.
+    image: prom/prometheus:v3
+    container_name: memo-prometheus
+    profiles: ["monitoring"]
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      # 설정 파일을 읽기 전용으로 넣는다 (prometheus.yml, alerts.yml)
+      - ./monitoring/prometheus:/etc/prometheus:ro
+    # volume을 두지 않는다. 실습용이라 컨테이너를 지우면 모은 값도 함께 사라진다.
+
+  grafana:
+    # Prometheus에 쌓인 값을 그래프로 보여 준다. 값을 직접 모으거나 저장하지 않는다.
+    # 데이터 소스와 대시보드는 monitoring/grafana/ 의 파일에서 읽는다. 화면에서 등록하지 않는다.
+    image: grafana/grafana:13.4
+    container_name: memo-grafana
+    profiles: ["monitoring"]
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    environment:
+      # 로그인 없이 연다. 로그인하지 않은 사용자는 보기만 할 수 있다 (Grafana 13은 보기 권한만 지원한다).
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      # 로그인 화면과 비밀번호 로그인을 끈다. Grafana의 기본 관리자 계정(초기 비밀번호가 알려져 있다)을 쓸 수 없게 한다.
+      # 그래서 화면에서는 고칠 수 없다. 데이터 소스와 대시보드는 monitoring/grafana/ 의 파일을 고친다.
+      # 쿼리를 시험할 때는 Prometheus의 화면(http://localhost:9090)을 쓴다.
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_AUTH_BASIC_ENABLED: "false"
+      # 사용 통계를 밖으로 보내지 않고, 새 버전도 확인하지 않는다
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+      # 첫 화면으로 "밀린 일" 대시보드를 연다
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/backlog.json
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
 
 volumes:
   memo-db-data:

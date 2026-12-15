@@ -1,0 +1,30 @@
+# Prometheus 설정. 로컬 개발용이다. compose.yaml의 prometheus 서비스가 이 파일을 읽는다.
+#
+# Prometheus가 하는 일은 두 가지다.
+#   1. 서버의 /actuator/prometheus를 주기마다 읽어서(scrape) 값을 시간순으로 쌓는다.
+#      서버가 값을 보내지 않는다. Prometheus가 읽으러 간다. 그래서 서버는 Prometheus의 주소를 모른다.
+#   2. 쌓은 값으로 경보 규칙(alerts.yml)을 주기마다 계산한다.
+#
+# 검사: 이 파일이나 alerts.yml을 고친 뒤에 실행한다.
+#   docker run --rm -v "$PWD/monitoring/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+#     prom/prometheus:v3 check config /etc/prometheus/prometheus.yml
+
+global:
+  # 서버를 읽는 주기. 서버가 밀린 일을 세는 주기와 같게 둔다 (monitoring.backlog.fixed-delay-ms).
+  scrape_interval: 15s
+  # 경보 규칙을 계산하는 주기
+  evaluation_interval: 15s
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  # job 이름은 모든 값에 job="server" 라벨로 붙는다. 경보 규칙이 이 이름을 쓴다.
+  - job_name: server
+    metrics_path: /actuator/prometheus
+    static_configs:
+      # 서버의 관리 포트(9080). 공개 포트(8080)에는 이 주소가 없다.
+      # host.docker.internal: 컨테이너 안에서 이 컴퓨터를 가리키는 이름이다 (Docker Desktop).
+      # 서버를 IntelliJ나 Gradle로 띄워도, compose의 app으로 띄워도 이 컴퓨터의 9080으로 닿는다.
+      # 관리 포트를 다른 값으로 띄웠으면 이 숫자도 바꾼다.
+      - targets: ["host.docker.internal:9080"]

@@ -1,0 +1,57 @@
+# 경보 규칙. Prometheus가 15초마다 계산한다 (prometheus.yml의 evaluation_interval).
+#
+# 규칙 하나의 구조
+#   expr : 조건. 이 식의 결과에 값이 있으면 조건에 맞은 것이다.
+#   for  : 조건이 이 시간 동안 이어져야 경보가 울린다. 그 전에는 "대기"(pending)다. 잠깐 튄 값을 거른다.
+# 상태는 http://localhost:9090/alerts 에서 본다. 대기는 노란색, 울림(firing)은 빨간색이다.
+#
+# 주의: 이 설정은 알림을 보내지 않는다. 경보의 상태만 화면에 보인다.
+# 알림(Slack, 이메일 등)을 보내려면 Alertmanager를 추가하고, 받을 사람을 정해야 한다.
+#
+# 검사: 이 파일을 고친 뒤에 실행한다. alerts.test.yml이 가짜 값으로 규칙을 돌려 본다.
+#   docker run --rm -v "$PWD/monitoring/prometheus:/etc/prometheus:ro" --entrypoint promtool \
+#     prom/prometheus:v3 test rules /etc/prometheus/alerts.test.yml
+
+groups:
+  - name: server
+    rules:
+      # Prometheus가 서버의 관리 포트를 읽지 못한다. 서버가 내려갔거나 관리 포트에 닿지 않는다.
+      # up: Prometheus가 직접 만드는 값이다. 읽기에 성공하면 1, 실패하면 0이다.
+      - alert: ServerDown
+        expr: up{job="server"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "서버의 지표를 읽을 수 없다"
+          description: "Prometheus가 {{ $labels.instance }}의 지표를 1분 넘게 읽지 못했다."
+
+  - name: backlog
+    rules:
+      # 일이 밀리고 있다: 가장 오래 기다린 일이 10분 넘게 끝나지 않았다.
+      # 이 규칙 하나가 모든 큐를 본다 (queue 라벨). 큐를 새로 만들어도 규칙을 고치지 않는다.
+      # 큐마다 기준이 달라야 하면 queue="..." 조건을 붙인 규칙을 따로 추가한다.
+      #
+      # max by (queue): 서버가 여러 대면 모든 서버가 같은 DB를 세어 같은 값을 낸다. 큐마다 값 하나로 줄인다.
+      # 값을 모르는 서버(NaN)가 섞여도 값을 아는 서버의 값이 남는다.
+      - alert: BacklogStalled
+        expr: max by (queue) (backlog_oldest_age_seconds) > 600
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.queue }}: 일이 밀리고 있다"
+          description: "가장 오래 기다린 일이 {{ $value | humanizeDuration }} 동안 끝나지 않았다."
+
+      # 밀린 일을 세지 못하고 있다: 값이 "모름"(NaN)이다.
+      # 서버는 세지 못하면 NaN을 낸다 (예: DB 장애, 세는 작업이 멈춤).
+      # NaN은 어떤 수와 비교해도 거짓이다. 그래서 위의 규칙은 NaN일 때 울리지 않는다. 이 규칙이 그 경우를 잡는다.
+      # "x != x"는 x가 NaN일 때만 참이다.
+      - alert: BacklogUnknown
+        expr: max by (queue) (backlog_size) != max by (queue) (backlog_size)
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.queue }}: 밀린 일을 세지 못하고 있다"
+          description: "서버가 2분 넘게 이 큐를 세지 못했다. DB에 접속할 수 있는지 확인한다."

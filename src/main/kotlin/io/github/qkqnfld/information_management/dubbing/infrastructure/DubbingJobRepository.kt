@@ -1,6 +1,8 @@
 package io.github.qkqnfld.information_management.dubbing.infrastructure
 
+import io.github.qkqnfld.information_management.common.monitoring.Backlog
 import io.github.qkqnfld.information_management.dubbing.domain.DubbingJob
+import io.github.qkqnfld.information_management.dubbing.domain.DubbingJobStatus
 import org.springframework.data.domain.Page
 import org.springframework.data.domain.Pageable
 import org.springframework.data.jpa.repository.JpaRepository
@@ -77,4 +79,17 @@ interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
         nativeQuery = true,
     )
     fun findUnfinishedByIdForUpdate(@Param("id") id: Long): DubbingJob?
+
+    /**
+     * 주어진 상태에 있는 작업의 수와 그 가운데 가장 먼저 접수한 시각 (지표용, DubbingJobBacklog).
+     * select new: 조회한 값으로 Backlog를 바로 만든다. 엔티티를 읽어 오지 않는다.
+     */
+    @Query(
+        """
+            select new io.github.qkqnfld.information_management.common.monitoring.Backlog(count(j), min(j.createdAt))
+            from DubbingJob j
+            where j.status in :statuses
+        """,
+    )
+    fun measureBacklog(@Param("statuses") statuses: Collection<DubbingJobStatus>): Backlog
 }

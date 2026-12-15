@@ -68,7 +68,8 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 | 인증 | JJWT 0.13 (JWT 발급·검증), SNS 공개키(JWKS) 서명 검증 |
 | 외부 연동 | Typecast TTS, AWS S3 (AWS SDK v2) |
 | API 문서 | springdoc-openapi 3.2 (Swagger UI) |
-| 상태 확인 | Spring Boot Actuator (헬스 체크) |
+| 상태 확인 | Spring Boot Actuator (헬스 체크, 주기 작업의 실행 기록), Micrometer (밀린 일의 지표) |
+| 감시 (로컬) | Prometheus 3 (지표 수집, 경보 규칙), Grafana 13 (그래프) |
 | 테스트 | JUnit 6, Testcontainers(PostgreSQL, RabbitMQ), MockMvc, mockito-kotlin |
 | 빌드·배포 | Gradle 9.7, Docker, GitHub Actions, GHCR, AWS EC2·RDS·SSM |
 
@@ -108,6 +109,12 @@ Kotlin + Spring Boot로 만들었고, 서버 구조를 배우려는 학습 프�
 
 5. API 문서를 연다: <http://localhost:8080/swagger-ui.html>
 
+6. 주기 작업의 실행 기록을 본다. 관리 포트(9080)를 쓴다. [서버 상태 확인](#서버-상태-확인-앱은-쓰지-않는다)을 본다.
+
+   ```bash
+   curl http://localhost:9080/actuator/scheduledtasks
+   ```
+
 - 서버가 시작할 때 Flyway가 스키마를 자동으로 만든다.
 - RabbitMQ가 없어도 서버는 시작한다. 그때 더빙 작업은 `PENDING`으로 남고, 브로커가 뜨면 처리된다.
 - RabbitMQ 관리 화면은 <http://localhost:15672>다. 계정은 [compose.yaml](compose.yaml)에 있다.
@@ -122,6 +129,7 @@ JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
 
 - 이 명령은 DB, RabbitMQ, 앱을 함께 띄운다. 앱은 DB와 RabbitMQ가 접속을 받을 수 있을 때 시작한다.
 - 호스트 포트는 `APP_PORT`로 바꾼다. 예: `APP_PORT=8082`.
+- 관리 포트의 호스트 포트는 `APP_MANAGEMENT_PORT`로 바꾼다 (기본 9080). 이 컴퓨터 안에서만 접속할 수 있다.
 - 중지는 `docker compose down`이다. DB 데이터는 volume에 남는다. RabbitMQ의 큐와 메시지는 사라진다.
 - DB 데이터까지 지우려면 `docker compose down -v`를 쓴다.
 
@@ -153,6 +161,7 @@ JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
 | `TYPECAST_API_KEY` | Typecast TTS 호출 | 더빙 작업이 실패한다 |
 | `AWS_S3_BUCKET` | 더빙 결과 파일을 저장할 버킷 | 더빙 작업이 실패한다 |
 | `AWS_REGION` | 버킷 리전 | `ap-northeast-2`를 쓴다 |
+| `MANAGEMENT_SERVER_ADDRESS` | 관리 포트(9080)가 접속을 받는 주소. 컨테이너에서는 `0.0.0.0`을 넣는다 | `127.0.0.1`에서 온 접속만 받는다 |
 | `SPRINGDOC_API_DOCS_ENABLED`, `SPRINGDOC_SWAGGER_UI_ENABLED` | 운영에서 `false`로 API 문서를 끈다 | API 문서가 켜진다 |
 
 - AWS 액세스 키는 환경변수로 넣지 않는다. 로컬은 `~/.aws/credentials`를 쓰고, EC2는 IAM 역할을 쓴다.
@@ -163,7 +172,7 @@ JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
 ## API 개요
 
 - 공개 API는 `/auth/**`와 `GET /dubbing-options`뿐이다.
-- 헬스 체크(`/actuator/health`)도 로그인 없이 열려 있다. 앱이 쓰는 API가 아니다. 아래 "서버 상태 확인"을 본다.
+- 헬스 체크(`/livez`, `/readyz`)도 로그인 없이 열려 있다. 앱이 쓰는 API가 아니다. 아래 "서버 상태 확인"을 본다.
 - 나머지 API는 `Authorization: Bearer <accessToken>` 헤더가 필요하다.
 - 요청·응답 형식의 기준은 [docs/openapi.json](docs/openapi.json)이다.
 - 동작 규칙(토큰 재발급, 상태 조회 간격, URL 만료)은 [docs/app-api-guide.md](docs/app-api-guide.md)에 있다.
@@ -226,20 +235,133 @@ JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
 
 - 남의 리소스에 접근하면 `403`이 아니라 `404`를 준다. 리소스의 존재를 숨기기 위해서다.
 
-### 서버 상태 확인 (공개, 앱은 쓰지 않는다)
+### 서버 상태 확인 (앱은 쓰지 않는다)
+
+서버는 포트를 두 개 연다. 운영 정보에는 클래스 이름, 예외 내용 같은 서버 내부 정보가 있다. 그래서 공개 포트에 두지 않는다.
+
+| 포트 | 있는 것 | 접속하는 쪽 |
+|---|---|---|
+| 8080 (공개 포트) | 앱이 쓰는 API, 헬스 체크 두 개 | 인터넷 |
+| 9080 (관리 포트) | 운영 정보 (Actuator) | 서버가 도는 컴퓨터 안에서만 |
+
+공개 포트의 헬스 체크다. 로그인이 필요 없다. 응답은 `{"status": "UP"}` 또는 `{"status": "DOWN"}`(HTTP 503)뿐이다.
 
 | 메서드 | 경로 | 보는 것 | 쓰는 곳 |
 |---|---|---|---|
-| GET | `/actuator/health/liveness` | 서버 프로세스가 살아 있는가 | 서버를 다시 시작할지 판단 |
-| GET | `/actuator/health/readiness` | 요청을 받을 수 있는가 (시작이 끝났고 종료 중이 아니다) | 로드밸런서, 배포 스크립트 |
-| GET | `/actuator/health` | DB, 브로커, 디스크까지 모두 | 감시와 경보 |
+| GET | `/livez` | 서버 프로세스가 살아 있는가 | 서버를 다시 시작할지 판단 |
+| GET | `/readyz` | 요청을 받을 수 있는가 (시작이 끝났고 종료 중이 아니다) | 로드밸런서, 배포 스크립트 |
 
-- 응답은 `{"status": "UP"}` 또는 `{"status": "DOWN"}`(HTTP 503)이다. 어느 부품이 문제인지는 응답에 넣지 않는다.
-- 로컬에서 부품별 상태를 보려면 환경변수 `MANAGEMENT_ENDPOINT_HEALTH_SHOW_DETAILS=always`로 실행한다.
+관리 포트의 운영 정보다. 로그인이 필요 없다. 이 포트를 인터넷에 열지 않는 것이 보호 장치다.
+
+| 메서드 | 경로 | 보는 것 | 쓰는 곳 |
+|---|---|---|---|
+| GET | `/actuator/health` | DB, 브로커, 디스크까지 부품별 상태 | 감시와 경보 |
+| GET | `/actuator/scheduledtasks` | 주기 작업마다 마지막 실행 시각, 성공 여부, 다음 실행 시각 | 주기 작업이 도는지 확인 |
+| GET | `/actuator/metrics/{지표 이름}` | 지표 하나의 값. 이름의 목록은 `/actuator/metrics` | 일이 밀리는지 확인 (아래 "밀린 일의 지표") |
+| GET | `/actuator/prometheus` | 모든 지표를 Prometheus가 읽는 형식으로 | Prometheus가 15초마다 읽는다 (아래 "지표 모으기와 경보") |
+
+```bash
+curl http://localhost:9080/actuator/scheduledtasks
+curl "http://localhost:9080/actuator/metrics/backlog.oldest.age?tag=queue:outbox"
+```
+
+- 주의: 방화벽과 보안 그룹에서 관리 포트(9080)를 열지 않는다. 관리 포트는 로그인 없이 운영 정보를 보여 준다.
+- 관리 포트는 기본으로 `127.0.0.1`에서 온 접속만 받는다 (`management.server.address`).
+- 컨테이너로 실행하면 컨테이너 밖에서 관리 포트에 접속할 수 없다. 접속하려면 `MANAGEMENT_SERVER_ADDRESS=0.0.0.0`을 넣고,
+  포트를 호스트의 `127.0.0.1`로만 내보낸다 (`-p 127.0.0.1:9080:9080`). [compose.yaml](compose.yaml)이 이렇게 한다.
+- 관리 포트를 공개 포트와 같은 값으로 설정하면 서버가 시작하지 않는다. 운영 정보가 공개 포트로 나가는 것을 막는다.
 - `/actuator/health`를 로드밸런서의 헬스 체크로 쓰지 않는다. 브로커가 내려가면 이 주소는 `DOWN`이 된다.
   그때도 서버는 요청을 받는다 (더빙 요청의 메시지는 보낼 편지함에 남는다).
-- readiness에는 DB와 브로커를 넣지 않았다. 모든 서버가 함께 쓰는 시스템이 잠깐 느려지면 모든 서버가 동시에 빠지기 때문이다.
-- Actuator의 다른 기능(env, metrics 등)은 HTTP로 열지 않는다.
+- `/readyz`에는 DB와 브로커를 넣지 않았다. 모든 서버가 함께 쓰는 시스템이 잠깐 느려지면 모든 서버가 동시에 빠지기 때문이다.
+
+주기 작업의 실행 기록을 읽을 때 알아 둘 점:
+
+- 시각은 UTC다. 한국 시각은 9시간을 더한다.
+- `SUCCESS`는 "작업이 예외를 밖으로 던지지 않았다"는 뜻이다. 보낼 편지함의 전달자(`OutboxRelay`)는 DB 장애를 직접 잡고
+  다음 실행에서 다시 시도한다. 그래서 그때도 `SUCCESS`로 보인다. 밀린 일의 양은 이 기록으로 알 수 없다.
+  그것은 아래의 지표로 본다.
+- 기록은 마지막 실행 한 번뿐이다. 서버의 메모리에 있어서 서버를 다시 시작하면 사라진다. 서버가 여러 대면 서버마다 따로다.
+
+#### 밀린 일의 지표
+
+밀린 일은 접수했지만 아직 끝나지 않은 일이다. 작업이 도는지를 보지 않고 결과를 본다.
+가장 오래 기다린 일의 기다린 시간이 계속 커지면 일이 밀리고 있다.
+
+| 지표 | 뜻 |
+|---|---|
+| `backlog.size` | 밀린 일의 수 |
+| `backlog.oldest.age` | 가장 오래 기다린 일이 기다린 시간(초). 밀린 일이 없으면 0 |
+
+큐는 `queue` 태그로 구분한다. 주소에 `?tag=queue:이름`을 붙여서 큐 하나의 값을 읽는다.
+
+| `queue` | 밀린 일 | 값이 계속 커지면 |
+|---|---|---|
+| `outbox` | 아직 브로커로 나가지 못한 메시지 | 브로커가 내려갔거나, 받을 큐가 없거나, 전달자가 멈췄다 |
+| `dubbing-jobs` | 끝나지 않은 더빙 작업 (`PENDING`, `PROCESSING`) | 리스너가 메시지를 받지 못하거나, TTS 업체가 계속 실패한다 |
+| `withdrawal-tasks` | 끝나지 않은 탈퇴 후처리 (`PENDING`, `PROCESSING`) | 탈퇴한 회원의 데이터가 지워지지 않고 남아 있다 |
+
+- 서버가 15초마다 큐를 세어 둔다 (`BacklogMetrics`). 지표를 읽을 때는 DB를 읽지 않는다. 그래서 DB가 느려도 지표는 바로 읽힌다.
+- 값이 `NaN`이면 "모름"이다. 0("세어 보니 밀린 일이 없다")과 다르다. 다음 경우에 `NaN`이 된다.
+  - 서버를 시작한 뒤 아직 세지 않았다.
+  - 세지 못했다 (예: DB 장애).
+  - 마지막으로 센 뒤 1분이 지났다 (`monitoring.backlog.max-staleness-ms`). 세는 작업이 멈추거나 늦어진 경우다.
+- 재시도 한도를 넘어 `FAILED`가 된 일은 세지 않는다. 그 일은 더 기다리지 않는다.
+- 큐를 새로 만들면 `BacklogSource`를 구현한 빈을 하나 추가한다. 지표의 이름은 그대로다.
+
+#### 지표 모으기와 경보 (로컬)
+
+지표를 주소로 읽으면 지금의 값만 보인다. 그래서 값을 모으는 도구를 따로 둔다.
+
+- **Prometheus**: 서버의 `/actuator/prometheus`를 15초마다 읽어서 값을 시간순으로 쌓는다. 쌓은 값으로 경보 규칙을 계산한다.
+- **Grafana**: Prometheus에 쌓인 값을 그래프로 보여 준다. 값을 직접 저장하지 않는다.
+
+```
+[서버 :9080 /actuator/prometheus]  ←─ 15초마다 읽는다 ─  [Prometheus :9090]  ←─ 값을 묻는다 ─  [Grafana :3000]
+```
+
+1. 서버를 띄운다. 관리 포트는 기본값(9080)이어야 한다.
+2. 감시 도구를 띄운다.
+
+   ```bash
+   docker compose up -d prometheus grafana
+   ```
+
+3. 화면을 연다.
+   - 그래프: <http://localhost:3000> ("밀린 일" 대시보드가 첫 화면이다)
+   - 경보의 상태: <http://localhost:9090/alerts>
+   - Prometheus가 서버를 읽고 있는지: <http://localhost:9090/targets>
+4. 끝나면 지운다. 모은 값도 함께 사라진다.
+
+   ```bash
+   docker compose rm -sf prometheus grafana
+   ```
+
+경보 규칙은 [monitoring/prometheus/alerts.yml](monitoring/prometheus/alerts.yml)에 있다.
+
+| 경보 | 조건 | 뜻 |
+|---|---|---|
+| `ServerDown` | 서버의 지표를 1분 넘게 읽지 못했다 | 서버가 내려갔거나 관리 포트에 닿지 않는다 |
+| `BacklogStalled` | 가장 오래 기다린 일이 10분을 넘겼고, 그 상태가 1분 이어졌다 | 그 큐의 일이 밀리고 있다 |
+| `BacklogUnknown` | 밀린 일의 값이 2분 넘게 `NaN`이다 | 서버가 그 큐를 세지 못한다 (예: DB 장애) |
+
+- 경보는 조건에 맞으면 먼저 대기(pending)가 되고, 정해진 시간이 이어지면 울림(firing)이 된다. 잠깐 튄 값을 거르기 위해서다.
+- `BacklogStalled` 하나가 모든 큐를 본다. 큐마다 기준이 달라야 하면 `queue="..."` 조건을 붙인 규칙을 추가한다.
+- 경보 규칙을 고치면 규칙 테스트를 돌린다. 가짜 값으로 "이 시각에 이 경보가 울리는가"를 확인한다.
+
+  ```bash
+  docker run --rm -v "$PWD/monitoring/prometheus:/etc/prometheus:ro" --entrypoint promtool prom/prometheus:v3 test rules /etc/prometheus/alerts.test.yml
+  ```
+
+- 대시보드는 [monitoring/grafana/dashboards/backlog.json](monitoring/grafana/dashboards/backlog.json)이 기준이다. Grafana가 30초마다 파일을 다시 읽는다.
+
+한계와 주의:
+
+- 알림을 보내지 않는다. 경보의 상태만 화면에 보인다. 알림을 보내려면 Alertmanager를 추가하고 받을 사람을 정해야 한다.
+- 모은 값은 컨테이너를 지우면 사라진다. volume을 두지 않았다.
+- 두 화면 모두 로그인이 없다. 그래서 포트를 이 컴퓨터(`127.0.0.1`)에만 연다. 밖으로 열지 않는다.
+- Grafana는 보기만 할 수 있다. 쿼리를 시험할 때는 Prometheus의 화면(<http://localhost:9090>)을 쓴다.
+- Prometheus는 `host.docker.internal:9080`으로 서버를 읽는다. Docker Desktop에서 동작한다.
+  서버의 관리 포트를 다른 값으로 띄웠으면 [prometheus.yml](monitoring/prometheus/prometheus.yml)의 대상도 바꾼다.
 
 ## 아키텍처
 
@@ -251,6 +373,7 @@ io.github.qkqnfld.information_management
 │   ├── config/           # OpenAPI, S3, JDSL 설정
 │   ├── exception/        # 도메인 예외의 공통 부모 (NotFoundException 등)
 │   ├── messaging/        # MessagePublisher(브로커 발행), Outbox·OutboxRelay(아웃박스 패턴)
+│   ├── monitoring/       # BacklogSource(밀린 일을 세는 계약), BacklogMetrics(지표로 내보내기)
 │   ├── presentation/     # ErrorResponse, PageResponse, GlobalExceptionHandler
 │   └── security/         # SecurityConfig, JWT 필터·발급, TokenCipher
 ├── member/               # 인증, 회원, 탈퇴
@@ -447,6 +570,7 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 외부 연동(SNS 클라이언트, `TtsClient`, `AudioStorage`, `MessagePublisher`)은 `@MockitoBean`으로 대체한다.
 - 외부 API 클라이언트는 `MockRestServiceServer`로 단위 테스트한다.
 - 탈퇴 Worker는 자동 실행을 막고, 테스트가 `processNext()`를 직접 호출한다.
+- 밀린 일의 지표도 자동으로 세지 않게 막고, 테스트가 `BacklogMetrics.sample()`을 직접 호출한다.
 - 더빙은 리스너의 자동 시작과 전달자를 끄고, 테스트가 `onJobMessage()`와 `OutboxRelay.relay()`를 직접 호출한다.
 - 서비스가 보낸 메시지는 `outbox_messages`의 행으로 확인한다.
 - 주의: 테스트용 `application.properties`는 main의 파일을 대체한다. main에 필수 속성을 추가하면 테스트 쪽에도 추가한다.

@@ -28,6 +28,9 @@ dependencies {
 	// 로드밸런서와 배포 스크립트가 이 주소로 "이 서버가 요청을 받을 수 있는가"를 확인한다.
 	// 지표를 기록하는 라이브러리(Micrometer)도 함께 들어온다.
 	implementation("org.springframework.boot:spring-boot-starter-actuator")
+	// 지표를 Prometheus가 읽는 형식으로 내보낸다 (/actuator/prometheus, 관리 포트).
+	// Prometheus는 이 주소를 주기마다 읽어서 값을 시간순으로 쌓는다. 버전은 Spring Boot가 정한다.
+	runtimeOnly("io.micrometer:micrometer-registry-prometheus")
 	// DB 스키마 버전 관리 (마이그레이션은 src/main/resources/db/migration). H2 지원은 core에 내장.
 	// Boot 4는 기술별 자동구성이 분리되어 flyway-core만으로는 동작하지 않고 이 모듈이 필요하다
 	implementation("org.springframework.boot:spring-boot-flyway")

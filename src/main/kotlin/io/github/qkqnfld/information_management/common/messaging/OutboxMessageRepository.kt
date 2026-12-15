@@ -1,5 +1,6 @@
 package io.github.qkqnfld.information_management.common.messaging
 
+import io.github.qkqnfld.information_management.common.monitoring.Backlog
 import org.springframework.data.jpa.repository.JpaRepository
 import org.springframework.data.jpa.repository.Modifying
 import org.springframework.data.jpa.repository.Query
@@ -41,4 +42,20 @@ interface OutboxMessageRepository : JpaRepository<OutboxMessage, Long> {
     @Modifying
     @Query("delete from OutboxMessage m where m.publishedAt < :before")
     fun deletePublishedBefore(@Param("before") before: LocalDateTime): Int
+
+    /**
+     * 아직 보내지 않은 메시지의 수와 그 가운데 가장 먼저 저장한 시각 (지표용, OutboxBacklog).
+     * 다음 시도 시각을 미룬 메시지도 센다. 그 메시지도 아직 나가지 못했다.
+     *
+     * select new: 조회한 값으로 Backlog를 바로 만든다. 엔티티를 읽어 오지 않는다.
+     * 보내지 않은 메시지만 든 인덱스(idx_outbox_messages_unpublished)로 찾는다.
+     */
+    @Query(
+        """
+            select new io.github.qkqnfld.information_management.common.monitoring.Backlog(count(m), min(m.createdAt))
+            from OutboxMessage m
+            where m.publishedAt is null
+        """,
+    )
+    fun measureBacklog(): Backlog
 }

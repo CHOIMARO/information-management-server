@@ -1,6 +1,8 @@
 package io.github.qkqnfld.information_management.member.infrastructure
 
+import io.github.qkqnfld.information_management.common.monitoring.Backlog
 import io.github.qkqnfld.information_management.member.domain.WithdrawalTask
+import io.github.qkqnfld.information_management.member.domain.WithdrawalTaskStatus
 import org.springframework.data.jpa.repository.JpaRepository
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
@@ -30,4 +32,17 @@ interface WithdrawalTaskRepository : JpaRepository<WithdrawalTask, Long> {
         @Param("now") now: LocalDateTime,
         @Param("staleBefore") staleBefore: LocalDateTime,
     ): WithdrawalTask?
+
+    /**
+     * 주어진 상태에 있는 작업의 수와 그 가운데 가장 먼저 만든 시각 (지표용, WithdrawalTaskBacklog).
+     * select new: 조회한 값으로 Backlog를 바로 만든다. 엔티티를 읽어 오지 않는다.
+     */
+    @Query(
+        """
+            select new io.github.qkqnfld.information_management.common.monitoring.Backlog(count(t), min(t.createdAt))
+            from WithdrawalTask t
+            where t.status in :statuses
+        """,
+    )
+    fun measureBacklog(@Param("statuses") statuses: Collection<WithdrawalTaskStatus>): Backlog
 }
