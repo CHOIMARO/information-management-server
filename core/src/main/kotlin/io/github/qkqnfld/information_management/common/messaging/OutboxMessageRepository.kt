@@ -32,16 +32,32 @@ interface OutboxMessageRepository : JpaRepository<OutboxMessage, Long> {
     fun findDueForUpdate(@Param("now") now: LocalDateTime, @Param("limit") limit: Int): List<OutboxMessage>
 
     /**
-     * 기준 시각보다 먼저 보낸 메시지를 지우고, 지운 행의 수를 돌려준다 (정리 배치용).
+     * 기준 시각보다 먼저 보낸 메시지를 가장 오래된 것부터 limit개까지 지우고, 지운 행의 수를 돌려준다.
+     * 정리 작업의 조각 하나다 (ChunkedDeleter가 트랜잭션을 열고 반복해서 부른다).
      * 아직 보내지 않은 메시지는 지우지 않는다. published_at이 null이면 이 조건에 맞지 않는다.
      *
-     * @Modifying: 이 쿼리가 조회가 아니라 변경임을 Spring Data에 알린다. delete 문 하나로 한꺼번에 지운다.
+     * @Modifying: 이 쿼리가 조회가 아니라 변경임을 Spring Data에 알린다.
      * 메서드 이름으로 만드는 삭제(deleteBy...)는 쓰지 않았다. 그 방식은 행을 모두 읽어 온 뒤에 하나씩 지운다.
      * 이 테이블은 메시지마다 행이 생겨서 지울 행이 많다.
+     *
+     * SQL의 꼴(하위 쿼리, for update skip locked, id = any(array(...)))은 RefreshTokenRepository.deleteExpiredChunk와 같다.
+     * 그곳에 이유를 적었다. 하위 쿼리는 idx_outbox_messages_published_at 인덱스로 찾는다 (V10).
      */
     @Modifying
-    @Query("delete from OutboxMessage m where m.publishedAt < :before")
-    fun deletePublishedBefore(@Param("before") before: LocalDateTime): Int
+    @Query(
+        value = """
+            delete from outbox_messages
+            where id = any(array(
+                select id from outbox_messages
+                where published_at < :before
+                order by published_at
+                limit :limit
+                for update skip locked
+            ))
+        """,
+        nativeQuery = true,
+    )
+    fun deletePublishedChunk(@Param("before") before: LocalDateTime, @Param("limit") limit: Int): Int
 
     /**
      * 아직 보내지 않은 메시지의 수와 그 가운데 가장 먼저 저장한 시각 (지표용, OutboxBacklog).

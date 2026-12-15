@@ -30,6 +30,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   나머지는 `Authorization: Bearer <access>` 필수. JwtAuthenticationFilter는 토큰의 회원이 아직 있는지도
   확인한다(ActiveMemberChecker, 탈퇴 직후 남은 access 토큰 거절).
   만료 refresh는 매일 04시 @Scheduled 배치(RefreshTokenCleanupScheduler → AuthService.deleteExpiredRefreshTokens)가 정리한다.
+  삭제는 조각으로 나눠서 한다 (아래 "정리 작업의 삭제").
 - 로그인은 SNS(카카오·구글·Apple)뿐이고 이메일 가입·로그인은 없다. 첫 SNS 로그인이 곧 가입(find-or-create)이다.
   카카오: access 토큰으로 user/me 조회 + access_token_info의 app_id가 KAKAO_APP_ID인지 확인.
   구글·Apple: 공개키(JWKS, JwksKeyLocator)로 서버가 직접 서명 검증 + aud 확인.
@@ -75,6 +76,22 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   `@SchedulerLock`은 메서드를 직접 불러도 걸린다. 그래서 `~Scheduler`의 메서드에만 붙이고, 테스트는 일의 내용을 부른다.
   잠금은 "동시에 두 프로그램이 실행하지 않는다"만 보장한다. 잠금을 건 작업도 두 번 실행되어도 안전하게 유지한다.
   ShedLock은 `:worker`만 쓴다 (api-server에는 그 라이브러리가 없다. ApiServerTest가 확인한다). 검증은 `SchedulerLockTest`(잠금을 푸는 방법: lock_until을 과거로 update).
+- 정리 작업의 삭제(`common/cleanup/`, ChunkedDeleter): 정리 작업은 지울 행을 조각으로 나눠서 지운다.
+  조각 = 한 번의 트랜잭션으로 지우는 행들 (cleanup.chunk-size, 1000행). refresh 토큰의 "묶음"(같은 로그인의 토큰)과 다른 말이다.
+  delete 한 문장으로 지우면 트랜잭션의 길이가 행의 수에 비례한다. 조각으로 나누면 전체 시간은 줄지 않고 트랜잭션 하나의 길이가 줄어든다.
+  ChunkedDeleter가 조각마다 새 트랜잭션을 연다 (TransactionTemplate, REQUIRES_NEW). 조각 하나가 실패해도 앞에서 지운 조각은 남는다.
+  끝나는 경우: 조각이 한도보다 적게 지웠다, 시간 한도(cleanup.max-duration, 10분)를 넘었다(경고를 남기고 멈춘다. 남은 행은 다음 실행이 지운다), 예외.
+  시간 한도는 주기 작업의 잠금의 최대 시간(1시간)보다 충분히 짧게 둔다.
+  역할: 언제·어느 프로그램이 = `~Scheduler`(:worker), 무엇을 지우는가(기준 시각, 보관 기간) = Service(AuthService, Outbox),
+  어떻게 나누는가 = ChunkedDeleter, 조각 하나의 SQL = 리포지토리(deleteExpiredChunk, deletePublishedChunk).
+  정리하는 Service 메서드는 `@Transactional(propagation = NOT_SUPPORTED)`로 둔다 (정리가 도는 내내 열려 있는 트랜잭션을 만들지 않는다).
+  기준 시각은 한 번만 정하고 모든 조각에 같은 값을 쓴다.
+  조각의 SQL: `delete ... where id = any(array(select id ... where 조건 order by 정렬 limit :limit for update skip locked))`.
+  PostgreSQL의 delete에는 limit이 없다. `id in (하위 쿼리)`로 쓰지 않는다 (limit을 파라미터로 받으면 테이블 전체를 읽는 계획이 될 수 있다).
+  skip locked: 다른 트랜잭션이 잠근 행은 기다리지 않고 건너뛴다. 그 행은 다음 실행이 지운다.
+  조각의 조건에는 인덱스가 있어야 한다 (V10: refresh_tokens.expires_at, outbox_messages.published_at). 없으면 조각마다 테이블 전체를 읽는다.
+  정리에는 메서드 이름으로 만드는 삭제(deleteBy...)를 쓰지 않는다 (행을 모두 메모리로 읽은 뒤에 하나씩 지운다).
+  정리 작업을 새로 만들면 인덱스(V파일) + 조각 쿼리 + ChunkedDeleter.deleteAll을 쓴다. 검증은 `ChunkedDeleterTest` (조각의 크기를 2로 잡은 ChunkedDeleter를 직접 만든다).
 - 밀린 일의 지표(`common/monitoring/`): DB를 큐로 쓰는 곳마다 밀린 일(접수했지만 끝나지 않은 일)을 지표로 낸다.
   backlog.size(밀린 일의 수), backlog.oldest.age(가장 오래 기다린 일이 기다린 시간, 초). 큐는 queue 태그로 구분한다
   (outbox, dubbing-jobs, withdrawal-tasks). 작업이 도는지가 아니라 결과를 본다. 기다린 시간이 계속 커지면 일이 밀리고 있다.
@@ -142,6 +159,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   보내지 못한 메시지는 나중에 나가므로 도착 순서는 보장하지 않는다. 받는 쪽은 순서에 기대지 않고 DB의 상태로 판단한다.
   전달 보장은 "최소 한 번"이다. 받는 쪽은 같은 메시지를 두 번 받아도 한 번만 처리해야 한다.
   보낸 행은 매일 04시 30분 @Scheduled 배치(OutboxCleanupScheduler → Outbox.deleteOldPublished)가 보관 기간(outbox.cleanup.retention-days, 7일) 뒤에 지운다.
+  삭제는 조각으로 나눠서 한다 (위 "정리 작업의 삭제").
   아직 보내지 않은 행은 지우지 않는다. 테스트는 OutboxRelay.relay()를 직접 부른다 (`OutboxTest`, `OutboxCleanupTest`).
 
 ## 아키텍처: 실용형 레이어드 (선택적 Facade)
@@ -195,6 +213,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 
 ```
 common/
+├── cleanup/          # ChunkedDeleter(많은 행을 조각으로 나눠서 지우기)
 ├── exception/        # NotFoundException 등 도메인 예외의 공통 부모
 ├── messaging/        # MessagePublisher(브로커 발행), Outbox·OutboxRelay(아웃박스 패턴)
 ├── monitoring/       # BacklogSource(밀린 일을 세는 계약), BacklogMetrics(지표로 내보내기)

@@ -596,6 +596,7 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 전달 보장은 "최소 한 번"이다. 같은 메시지가 두 번 갈 수 있다. 받는 쪽은 DB의 상태를 확인해 한 번만 처리한다.
 - 도착 순서는 보장하지 않는다. 받는 쪽은 순서에 기대지 않는다.
 - 보낸 행은 보관 기간(7일)이 지나면 매일 04시 30분 배치(`OutboxCleanupScheduler` → `Outbox.deleteOldPublished()`)가 지운다.
+  삭제는 조각으로 나눠서 한다 ([정리 작업: 조각으로 나눠서 지우기](#정리-작업-조각으로-나눠서-지우기)).
 - `MessagePublisher` 인터페이스가 발행하는 쪽에서 브로커를 숨긴다. 구현체는 `RabbitMessagePublisher`다.
 
 ### 인증: refresh 토큰 교체와 재사용 감지
@@ -607,6 +608,7 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 교체된 토큰은 1분 동안만 다시 받는다. 동시 재발급과 응답 유실에 대비한다.
 - 1분이 지난 뒤 교체된 토큰이 오면 토큰 유출로 보고 묶음 전체를 지운다.
 - 만료된 refresh 토큰은 매일 04시 배치(`RefreshTokenCleanupScheduler` → `AuthService.deleteExpiredRefreshTokens()`)가 정리한다.
+  삭제는 조각으로 나눠서 한다 ([정리 작업: 조각으로 나눠서 지우기](#정리-작업-조각으로-나눠서-지우기)).
 
 ### SNS 토큰 검증
 
@@ -690,6 +692,68 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 잠금 선언(`@SchedulerLock`)은 `:worker`의 `~Scheduler` 메서드에만 붙인다. "어느 프로그램이 실행하는가"는 업무 규칙이 아니다.
   `api-server`에는 ShedLock이 들어가지 않는다.
 
+### 정리 작업: 조각으로 나눠서 지우기
+
+정리 작업 둘(만료된 refresh 토큰, 보낸 지 오래된 메시지)은 지울 행을 **조각**으로 나눠서 지운다.
+조각은 한 번의 트랜잭션으로 지우는 행들이다 (최대 1000행, `cleanup.chunk-size`).
+
+`delete` 한 문장으로 지우면 트랜잭션의 길이가 행의 수에 비례한다. 긴 트랜잭션은 세 가지가 나쁘다.
+
+1. 중간에 실패하면 전부 되돌아간다. 다음 실행은 더 많은 행으로 처음부터 시작한다.
+2. PostgreSQL은 열려 있는 트랜잭션이 볼 수도 있는 옛 행을 청소(vacuum)하지 못한다. 모든 테이블이 영향을 받는다.
+3. 실행 시간에 한도가 없다. 주기 작업의 잠금은 "최대 시간이 실제 실행 시간보다 훨씬 길다"는 전제에 기댄다.
+
+역할은 넷으로 나뉜다.
+
+| 아는 것 | 자리 |
+|---|---|
+| 언제 시작하는가, 어느 프로그램이 하는가 | `:worker`의 `~Scheduler` |
+| 무엇을 지우는가 (기준 시각, 보관 기간) | `AuthService`, `Outbox` |
+| 어떻게 나누는가 (조각의 크기, 시간 한도, 트랜잭션) | `common/cleanup/ChunkedDeleter` |
+| 조각 하나를 지우는 SQL | 리포지토리 (`deleteExpiredChunk`, `deletePublishedChunk`) |
+
+`ChunkedDeleter`는 조각마다 트랜잭션을 하나 열고 닫는다. 끝나는 경우는 셋이다.
+
+1. 조각이 한도보다 적게 지웠다. 지울 행이 더 없다.
+2. 시간 한도(`cleanup.max-duration`, 10분)를 넘었다. 경고를 남기고 멈춘다. 남은 행은 다음 실행이 지운다.
+3. 조각이 실패했다. 예외를 던진다. 그때까지 지운 조각은 남는다.
+
+조각 하나를 지우는 SQL은 아래 꼴이다.
+
+```sql
+delete from refresh_tokens
+where id = any(array(
+    select id from refresh_tokens
+    where expires_at < :cutoff
+    order by expires_at
+    limit :limit
+    for update skip locked
+))
+```
+
+- PostgreSQL의 `delete`에는 `limit`이 없다. 그래서 지울 id를 하위 쿼리로 먼저 고른다.
+- `for update skip locked`: 다른 트랜잭션이 잠근 행은 기다리지 않고 건너뛴다. 정리가 요청을 기다리지 않는다. 건너뛴 행은 다음 실행이 지운다.
+- `id in (하위 쿼리)`가 아니라 `id = any(array(...))`로 쓴다. `limit`을 파라미터로 받으면 `in` 꼴은 테이블 전체를 읽는 계획이 될 수 있다
+  (100만 행에서 조각 하나가 0.4ms가 아니라 37ms였다).
+- 조각의 조건에는 인덱스가 있어야 한다 (`V10`). 인덱스가 없으면 조각마다 테이블 전체를 읽는다. 나누지 않을 때보다 훨씬 느리다
+  (100만 행에서 조각 하나가 1ms가 아니라 99ms였다).
+- 기준 시각은 시작할 때 한 번만 정한다. 모든 조각이 같은 값을 쓴다.
+- 트랜잭션은 `@Transactional`이 아니라 `TransactionTemplate`으로 연다. 반복문의 한 바퀴가 트랜잭션 하나여야 하기 때문이다.
+  부르는 쪽에 트랜잭션이 있어도 조각은 새 트랜잭션에서 실행한다 (`REQUIRES_NEW`).
+
+측정 (만료된 refresh 토큰, Testcontainers PostgreSQL 17, 테스트 JVM의 힙 512MB):
+
+| | 전체 시간 | 늘어난 힙 | 가장 긴 트랜잭션 |
+|---|---|---|---|
+| 바꾸기 전, 10만 행 (행을 모두 읽고 하나씩 `delete`. 한 트랜잭션) | 10.2초 | 157MB | 10.1초 |
+| 바꾼 뒤, 10만 행 (100조각) | 0.14초 | 6MB | 2ms 이하 |
+| 바꾼 뒤, 100만 행 (1000조각) | 1.9초 | 19MB | 2ms 이하 |
+
+- refresh 토큰의 정리는 전체 시간도 줄었다. 바꾸기 전의 방식이 행마다 `delete`를 한 번씩 보냈기 때문이다.
+- 보낼 편지함의 정리는 바꾸기 전에도 `delete` 한 문장이었다. 그쪽은 전체 시간이 줄지 않는다 (100만 행 중 39만 5천 행: 0.13초 → 0.48초).
+  줄어드는 것은 트랜잭션 하나의 길이다 (128ms → 19ms). 행이 늘어도 조각의 길이는 그대로다.
+- "가장 긴 트랜잭션"은 20ms마다 `pg_stat_activity`를 읽어서 본 값이다.
+
 ## DB 마이그레이션
 
 스키마는 Flyway가 관리한다. Hibernate는 엔티티와 DB가 일치하는지 검증만 한다 (`ddl-auto=validate`).
@@ -735,6 +799,8 @@ DB 커밋과 브로커 발행은 한 트랜잭션으로 묶을 수 없다.
 - 서비스가 보낸 메시지는 `outbox_messages`의 행으로 확인한다.
 - 주기 작업은 "언제 시작하는가"(`:worker`의 `~Scheduler`)와 "무엇을 하는가"(`:core`의 Service)가 다른 클래스에 있다.
   테스트는 일의 내용을 직접 부른다. 예: `AuthService.deleteExpiredRefreshTokens()`, `Outbox.deleteOldPublished()`.
+- 정리 작업의 조각 삭제는 `ChunkedDeleterTest`가 검증한다. 실제 설정의 조각은 1000행이다.
+  테스트는 조각의 크기를 2로 잡은 `ChunkedDeleter`를 직접 만든다. 그래야 행 몇 개로 여러 조각을 만들 수 있다.
 - 주기 작업의 잠금은 `SchedulerLockTest`가 검증한다. 이 테스트만 `~Scheduler`의 메서드를 부른다 (잠금은 메서드를 직접 불러도 걸린다).
   프로그램 둘을 띄우는 대신 같은 메서드를 두 번 부르거나 여러 스레드로 함께 부른다. 잠금 시간이 지난 상황은 `lock_until`을 과거로 바꿔서 만든다.
 - 주의: `apps/all-in-one`의 테스트용 `application.properties`는 main의 `application.properties`를 대체한다.

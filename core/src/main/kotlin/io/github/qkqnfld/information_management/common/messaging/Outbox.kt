@@ -1,5 +1,6 @@
 package io.github.qkqnfld.information_management.common.messaging
 
+import io.github.qkqnfld.information_management.common.cleanup.ChunkedDeleter
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.context.ApplicationEventPublisher
@@ -28,6 +29,7 @@ class Outbox(
     private val outboxMessageRepository: OutboxMessageRepository,
     private val messagePublisher: MessagePublisher,
     private val eventPublisher: ApplicationEventPublisher,
+    private val chunkedDeleter: ChunkedDeleter,
     @Value("\${outbox.cleanup.retention-days:7}") private val retentionDays: Long,
 ) {
 
@@ -114,12 +116,22 @@ class Outbox(
      * 아직 보내지 않은 메시지는 아무리 오래되어도 지우지 않는다. 그 메시지는 전달자가 보내야 한다.
      * 여러 번 실행해도 결과가 같다. 그래서 두 프로그램이 함께 실행해도 안전하다.
      *
-     * @param now 기준 시각. 보낸 시각이 (이 시각 - 보관 기간)보다 앞선 메시지를 지운다
+     * 조각으로 나눠서 지운다 (ChunkedDeleter). 조각마다 트랜잭션이 하나다.
+     * 이 테이블은 메시지마다 행이 생긴다. 하루치가 한 번에 지워지므로 지울 행이 많다.
+     *
+     * NOT_SUPPORTED = 이 메서드는 트랜잭션 없이 실행한다. 부르는 쪽에 트랜잭션이 있으면 잠시 멈춰 둔다.
+     * 정리가 도는 내내 열려 있는 트랜잭션을 만들지 않는다.
+     *
+     * @param now 기준 시각. 보낸 시각이 (이 시각 - 보관 기간)보다 앞선 메시지를 지운다. 모든 조각이 같은 기준을 쓴다
      * @return 지운 메시지의 수
      */
-    @Transactional
-    fun deleteOldPublished(now: LocalDateTime = LocalDateTime.now()): Int =
-        outboxMessageRepository.deletePublishedBefore(now.minusDays(retentionDays))
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
+    fun deleteOldPublished(now: LocalDateTime = LocalDateTime.now()): Long {
+        val before = now.minusDays(retentionDays)
+        return chunkedDeleter.deleteAll("outbox-messages") { limit ->
+            outboxMessageRepository.deletePublishedChunk(before, limit)
+        }
+    }
 
     companion object {
         /** 한 번에 읽어서 보내는 메시지의 최대 개수. */

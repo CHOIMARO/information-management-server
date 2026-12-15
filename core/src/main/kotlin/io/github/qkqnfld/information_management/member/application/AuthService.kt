@@ -1,5 +1,6 @@
 package io.github.qkqnfld.information_management.member.application
 
+import io.github.qkqnfld.information_management.common.cleanup.ChunkedDeleter
 import io.github.qkqnfld.information_management.common.security.JwtTokenProvider
 import io.github.qkqnfld.information_management.common.security.TokenCipher
 import io.github.qkqnfld.information_management.member.domain.AuthCredential
@@ -21,6 +22,7 @@ import io.github.qkqnfld.information_management.member.infrastructure.RefreshTok
 import org.slf4j.LoggerFactory
 import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
+import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
 import java.time.Duration
 import java.time.LocalDateTime
@@ -49,6 +51,7 @@ class AuthService(
     private val kakaoApiClient: KakaoApiClient,
     private val googleApiClient: GoogleApiClient,
     private val appleApiClient: AppleApiClient,
+    private val chunkedDeleter: ChunkedDeleter,
     @Value("\${jwt.refresh-expiration-ms}") private val refreshExpirationMs: Long,
     /** 교체된 refresh 토큰을 다시 받아 주는 시간(초). 동시 재발급과 응답 유실에 대비한다. */
     @Value("\${jwt.refresh-reuse-grace-seconds:60}") refreshReuseGraceSeconds: Long,
@@ -236,12 +239,19 @@ class AuthService(
      *
      * 여러 번 실행해도 결과가 같다. 그래서 두 프로그램이 함께 실행해도 안전하다.
      *
-     * @param now 기준 시각. 만료 시각이 이 시각보다 앞선 토큰을 지운다
+     * 조각으로 나눠서 지운다 (ChunkedDeleter). 조각마다 트랜잭션이 하나다.
+     * 중간에 실패해도 그때까지 지운 조각은 남는다.
+     *
+     * NOT_SUPPORTED = 이 메서드는 트랜잭션 없이 실행한다.
+     * 클래스 기본값(readOnly 트랜잭션)을 그대로 쓰면 정리가 도는 내내 바깥 트랜잭션 하나가 열려 있다.
+     * 트랜잭션을 짧게 나누려는 목적과 반대다.
+     *
+     * @param now 기준 시각. 만료 시각이 이 시각보다 앞선 토큰을 지운다. 모든 조각이 이 값을 쓴다
      * @return 삭제한 토큰의 수
      */
-    @Transactional
+    @Transactional(propagation = Propagation.NOT_SUPPORTED)
     fun deleteExpiredRefreshTokens(now: LocalDateTime = LocalDateTime.now()): Long =
-        refreshTokenRepository.deleteByExpiresAtBefore(now)
+        chunkedDeleter.deleteAll("refresh-tokens") { limit -> refreshTokenRepository.deleteExpiredChunk(now, limit) }
 
     /**
      * access + refresh 발급. refresh는 예측 불가능한 난수(UUID v4)로 만들고, DB에는 해시만 저장한다.
