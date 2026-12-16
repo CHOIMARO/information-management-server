@@ -9,7 +9,7 @@ import jakarta.persistence.GenerationType
 import jakarta.persistence.Id
 import jakarta.persistence.Table
 import java.time.Duration
-import java.time.LocalDateTime
+import java.time.Instant
 
 /**
  * 더빙 작업. 앱 요청으로 PENDING 상태로 만들어지고, Worker가 처리해 상태를 바꾼다.
@@ -48,7 +48,7 @@ class DubbingJob(
     val id: Long = 0,
 
     @Column(nullable = false)
-    val createdAt: LocalDateTime = LocalDateTime.now(),
+    val createdAt: Instant = Instant.now(),
 ) {
     init {
         require((presetVoice == null) != (customVoiceId == null)) {
@@ -78,11 +78,11 @@ class DubbingJob(
         protected set
 
     @Column
-    var startedAt: LocalDateTime? = null
+    var startedAt: Instant? = null
         protected set
 
     @Column
-    var completedAt: LocalDateTime? = null
+    var completedAt: Instant? = null
         protected set
 
     /**
@@ -92,14 +92,14 @@ class DubbingJob(
      * 이 값이 없으면 같은 작업의 메시지가 한 번 더 왔을 때(중복) 대기 시간을 건너뛰고 바로 다시 시도한다.
      */
     @Column
-    var nextAttemptAt: LocalDateTime? = null
+    var nextAttemptAt: Instant? = null
         protected set
 
     /**
      * Worker가 처리를 시작한다.
      * 서버가 처리 도중 멈춰서 PROCESSING에 남은 작업을 다시 가져온 경우도 여기로 온다.
      */
-    fun start(now: LocalDateTime = LocalDateTime.now()) {
+    fun start(now: Instant = Instant.now()) {
         check(status == DubbingJobStatus.PENDING || status == DubbingJobStatus.PROCESSING) {
             "시작할 수 없는 상태입니다: $status"
         }
@@ -110,7 +110,7 @@ class DubbingJob(
     }
 
     /** 결과 파일 업로드까지 끝났다. */
-    fun complete(audioKey: String, now: LocalDateTime = LocalDateTime.now()) {
+    fun complete(audioKey: String, now: Instant = Instant.now()) {
         check(status == DubbingJobStatus.PROCESSING) { "완료할 수 없는 상태입니다: $status" }
         status = DubbingJobStatus.COMPLETED
         this.audioKey = audioKey
@@ -123,7 +123,7 @@ class DubbingJob(
      *
      * @param nextAttemptAt 다음 시도를 시작할 수 있는 가장 이른 시각
      */
-    fun retryLater(reason: String, nextAttemptAt: LocalDateTime) {
+    fun retryLater(reason: String, nextAttemptAt: Instant) {
         check(status == DubbingJobStatus.PROCESSING) { "재시도할 수 없는 상태입니다: $status" }
         status = DubbingJobStatus.PENDING
         failureReason = reason.take(MAX_REASON_LENGTH)
@@ -131,12 +131,12 @@ class DubbingJob(
     }
 
     /** 다시 시도하려고 기다리는 중이고, 아직 다음 시도 시각이 되지 않았는지. */
-    fun isWaitingForRetry(now: LocalDateTime = LocalDateTime.now()): Boolean {
+    fun isWaitingForRetry(now: Instant = Instant.now()): Boolean {
         return status == DubbingJobStatus.PENDING && nextAttemptAt?.isAfter(now) == true
     }
 
     /** 다시 시도해도 소용없는 실패다. */
-    fun fail(reason: String, now: LocalDateTime = LocalDateTime.now()) {
+    fun fail(reason: String, now: Instant = Instant.now()) {
         check(status == DubbingJobStatus.PENDING || status == DubbingJobStatus.PROCESSING) {
             "실패 처리할 수 없는 상태입니다: $status"
         }
@@ -168,7 +168,7 @@ class DubbingJob(
      * @param deadline 접수한 뒤에 새 시도를 시작할 수 있는 시간
      * @param at 새 시도를 시작하려는 시각. 다시 시도할 작업이면 다음 시도 시각을 넘긴다
      */
-    fun isExpired(deadline: Duration, at: LocalDateTime = LocalDateTime.now()): Boolean {
+    fun isExpired(deadline: Duration, at: Instant = Instant.now()): Boolean {
         return !at.isBefore(createdAt.plus(deadline))
     }
 

@@ -8,7 +8,7 @@ import jakarta.persistence.GenerationType
 import jakarta.persistence.Id
 import jakarta.persistence.OneToMany
 import jakarta.persistence.Table
-import java.time.LocalDateTime
+import java.time.Instant
 
 /**
  * 메모 도메인 모델이자 memos 테이블과 매핑되는 JPA 엔티티.
@@ -34,7 +34,7 @@ class Memo(
     val id: Long = 0,
 
     @Column(nullable = false)
-    val createdAt: LocalDateTime = LocalDateTime.now(),
+    val createdAt: Instant = Instant.now(),
 ) {
     @Column(nullable = false, length = 200)
     var title: String = title

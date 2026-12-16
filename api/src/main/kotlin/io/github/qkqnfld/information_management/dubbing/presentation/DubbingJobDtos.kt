@@ -1,5 +1,6 @@
 package io.github.qkqnfld.information_management.dubbing.presentation
 
+import io.github.qkqnfld.information_management.common.presentation.toKoreaTime
 import io.github.qkqnfld.information_management.dubbing.application.DubbingJobResult
 import io.github.qkqnfld.information_management.dubbing.domain.DubbingJob
 import io.github.qkqnfld.information_management.dubbing.domain.DubbingJobStatus
@@ -72,8 +73,8 @@ data class DubbingJobResponse(
                 customVoiceId = job.customVoiceId,
                 speed = job.speed,
                 audioUrl = result.audioUrl,
-                createdAt = job.createdAt,
-                completedAt = job.completedAt,
+                createdAt = job.createdAt.toKoreaTime(),
+                completedAt = job.completedAt?.toKoreaTime(),
             )
         }
     }

@@ -1,6 +1,6 @@
 package io.github.qkqnfld.information_management.common.monitoring
 
-import java.time.LocalDateTime
+import java.time.Instant
 
 /**
  * 밀린 일을 세는 쪽이 구현하는 계약. DB를 큐로 쓰는 곳마다 구현한다 (보낼 편지함, 더빙 작업, 탈퇴 후처리).
@@ -36,5 +36,5 @@ interface BacklogSource {
  */
 data class Backlog(
     val size: Long,
-    val oldestCreatedAt: LocalDateTime?,
+    val oldestCreatedAt: Instant?,
 )

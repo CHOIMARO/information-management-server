@@ -17,7 +17,8 @@ import io.micrometer.core.instrument.simple.SimpleMeterRegistry
 import org.junit.jupiter.api.BeforeEach
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
-import java.time.LocalDateTime
+import java.time.Duration
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -77,14 +78,14 @@ class BacklogMetricsTest {
 
     @Test
     fun `보낼 편지함은 아직 보내지 않은 메시지를 센다`() {
-        val now = LocalDateTime.now()
+        val now = Instant.now()
         // 10분 전에 저장했고 아직 나가지 못했다
-        outboxMessageRepository.save(OutboxMessage("some.queue", "오래 기다린 메시지", createdAt = now.minusMinutes(10)))
+        outboxMessageRepository.save(OutboxMessage("some.queue", "오래 기다린 메시지", createdAt = now.minus(Duration.ofMinutes(10))))
         // 보내지 못해서 다음 시도 시각을 미뤘다. 이 메시지도 아직 나가지 못했다
         outboxMessageRepository.save(OutboxMessage("some.queue", "다시 보낼 메시지").apply { markFailed() })
         // 이미 보냈다. 세지 않는다
         outboxMessageRepository.save(
-            OutboxMessage("some.queue", "보낸 메시지", createdAt = now.minusHours(1)).apply { markPublished() },
+            OutboxMessage("some.queue", "보낸 메시지", createdAt = now.minus(Duration.ofHours(1))).apply { markPublished() },
         )
 
         backlogMetrics.sample()
@@ -95,18 +96,18 @@ class BacklogMetricsTest {
 
     @Test
     fun `더빙은 끝나지 않은 작업을 센다`() {
-        val now = LocalDateTime.now()
+        val now = Instant.now()
         val memberId = testMembers.newMemberId()
-        fun job(createdAt: LocalDateTime) =
+        fun job(createdAt: Instant) =
             DubbingJob(memberId = memberId, text = "안녕하세요", presetVoice = PresetVoice.SEOHYEON, createdAt = createdAt)
 
         // 대기 중 (5분 전에 접수)
-        dubbingJobRepository.save(job(now.minusMinutes(5)))
+        dubbingJobRepository.save(job(now.minus(Duration.ofMinutes(5))))
         // 처리 중
-        dubbingJobRepository.save(job(now.minusMinutes(1)).apply { start() })
+        dubbingJobRepository.save(job(now.minus(Duration.ofMinutes(1))).apply { start() })
         // 끝난 작업은 세지 않는다 (완료, 실패)
-        dubbingJobRepository.save(job(now.minusHours(1)).apply { start(); complete("audio/key.mp3") })
-        dubbingJobRepository.save(job(now.minusHours(2)).apply { fail("다시 시도해도 소용없는 실패") })
+        dubbingJobRepository.save(job(now.minus(Duration.ofHours(1))).apply { start(); complete("audio/key.mp3") })
+        dubbingJobRepository.save(job(now.minus(Duration.ofHours(2))).apply { fail("다시 시도해도 소용없는 실패") })
 
         backlogMetrics.sample()
 
@@ -116,15 +117,15 @@ class BacklogMetricsTest {
 
     @Test
     fun `탈퇴 후처리는 끝나지 않은 작업을 센다`() {
-        val now = LocalDateTime.now()
-        fun task(createdAt: LocalDateTime) =
+        val now = Instant.now()
+        fun task(createdAt: Instant) =
             WithdrawalTask(memberId = 1, type = WithdrawalTaskType.DATA_CLEANUP, target = "dubbing", createdAt = createdAt)
 
         // 대기 중 (3분 전에 만듦)
-        withdrawalTaskRepository.save(task(now.minusMinutes(3)))
+        withdrawalTaskRepository.save(task(now.minus(Duration.ofMinutes(3))))
         // 끝난 작업은 세지 않는다 (완료, 재시도 한도를 넘은 실패)
-        withdrawalTaskRepository.save(task(now.minusHours(1)).apply { start(); complete() })
-        withdrawalTaskRepository.save(task(now.minusHours(2)).apply { fail("재시도 한도를 넘었습니다") })
+        withdrawalTaskRepository.save(task(now.minus(Duration.ofHours(1))).apply { start(); complete() })
+        withdrawalTaskRepository.save(task(now.minus(Duration.ofHours(2))).apply { fail("재시도 한도를 넘었습니다") })
 
         backlogMetrics.sample()
 
@@ -135,7 +136,7 @@ class BacklogMetricsTest {
     @Test
     fun `일이 끝나면 다음에 셀 때 값이 줄어든다`() {
         val message = outboxMessageRepository.save(
-            OutboxMessage("some.queue", "곧 나갈 메시지", createdAt = LocalDateTime.now().minusMinutes(10)),
+            OutboxMessage("some.queue", "곧 나갈 메시지", createdAt = Instant.now().minus(Duration.ofMinutes(10))),
         )
         backlogMetrics.sample()
         assertEquals(1.0, size(meterRegistry, "outbox"))
@@ -152,7 +153,7 @@ class BacklogMetricsTest {
     @Test
     fun `아직 세지 않은 큐의 값은 숫자가 아니다`() {
         val registry = SimpleMeterRegistry()
-        metricsOf(FakeSource("fake") { Backlog(3, LocalDateTime.now()) }).bindTo(registry)
+        metricsOf(FakeSource("fake") { Backlog(3, Instant.now()) }).bindTo(registry)
 
         // 0과 구분한다. 0은 "세어 보니 밀린 일이 없다"는 뜻이다
         assertTrue(size(registry, "fake").isNaN())
@@ -164,9 +165,9 @@ class BacklogMetricsTest {
         var databaseIsDown = false
         val broken = FakeSource("broken") {
             if (databaseIsDown) throw IllegalStateException("DB에 접속할 수 없음")
-            Backlog(7, LocalDateTime.now().minusMinutes(1))
+            Backlog(7, Instant.now().minus(Duration.ofMinutes(1)))
         }
-        val healthy = FakeSource("healthy") { Backlog(2, LocalDateTime.now().minusMinutes(2)) }
+        val healthy = FakeSource("healthy") { Backlog(2, Instant.now().minus(Duration.ofMinutes(2))) }
         val registry = SimpleMeterRegistry()
         val metrics = metricsOf(broken, healthy).apply { bindTo(registry) }
 

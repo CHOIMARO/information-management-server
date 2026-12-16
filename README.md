@@ -167,6 +167,7 @@ JWT_SECRET=$(openssl rand -base64 48) docker compose up -d --build
 | `TYPECAST_API_KEY` | Typecast TTS 호출 | 더빙 작업이 실패한다 |
 | `AWS_S3_BUCKET` | 더빙 결과 파일을 저장할 버킷 | 더빙 작업이 실패한다 |
 | `AWS_REGION` | 버킷 리전 | `ap-northeast-2`를 쓴다 |
+| `TZ` | 로그에 찍히는 시각의 시간대 (compose는 `Asia/Seoul`) | 컨테이너에서는 로그의 시각이 UTC다. 저장하는 시각과 응답의 시각은 달라지지 않는다 |
 | `MANAGEMENT_SERVER_ADDRESS` | 관리 포트(9080)가 접속을 받는 주소. 컨테이너에서는 `0.0.0.0`을 넣는다 | `127.0.0.1`에서 온 접속만 받는다 |
 | `SPRINGDOC_API_DOCS_ENABLED`, `SPRINGDOC_SWAGGER_UI_ENABLED` | 운영에서 `false`로 API 문서를 끈다 | API 문서가 켜진다 |
 
@@ -771,6 +772,38 @@ where id = any(array(
   줄어드는 것은 트랜잭션 하나의 길이다 (128ms → 19ms). 행이 늘어도 조각의 길이는 그대로다.
 - "가장 긴 트랜잭션"은 20ms마다 `pg_stat_activity`를 읽어서 본 값이다.
 
+### 시각: 순간으로 저장하고 응답에서만 한국 시간으로 바꾼다
+
+시각을 적는 방법은 둘이다.
+
+| 방법 | 뜻 | Kotlin | PostgreSQL |
+|---|---|---|---|
+| 벽시계의 숫자 | "15:40". 어느 시간대의 숫자인지는 값에 없다 | `LocalDateTime` | `timestamp` |
+| 순간 | 전 세계에서 같은 한 시점 | `Instant` | `timestamptz` |
+
+- 서버는 시각을 순간으로 저장하고 비교한다. 엔티티의 필드는 `Instant`이고 컬럼은 `timestamptz`다.
+- 한국 시간으로 바꾸는 곳은 응답 DTO뿐이다 (`toKoreaTime()`). 앱과의 약속은 "시간대 표시가 없는 한국 시간"이다.
+- cron 작업의 시간대는 코드에 적는다 (`@Scheduled(zone = "Asia/Seoul")`).
+
+풀려는 문제:
+
+- 벽시계의 숫자는 프로그램의 시간대를 따른다 (`LocalDateTime.now()`). 프로그램은 둘이다 (`api`, `worker`).
+- 한 프로그램에서 환경변수 `TZ`가 빠지면, 두 프로그램이 같은 행의 시각을 9시간 다르게 본다.
+- `api`가 UTC이고 `worker`가 한국 시간이면, 방금 접수한 작업이 9시간 전에 접수한 작업으로 보인다. 모든 더빙 작업이 기한을 넘겨 실패한다.
+- 반대이면, 점검이 멈춘 작업을 9시간 동안 찾지 못한다.
+- 순간으로 저장하면 프로그램의 시간대가 결과를 바꾸지 않는다. `TZ`는 로그에 찍히는 시각에만 쓴다.
+
+새 시각을 추가할 때:
+
+1. 엔티티의 필드를 `Instant`로 둔다. 지금 시각은 `Instant.now()`로 얻는다.
+2. 컬럼을 `timestamp(6) with time zone`으로 만든다 (새 V 파일).
+3. 응답에 넣을 때는 응답 DTO에서 `toKoreaTime()`으로 바꾼다.
+
+- 주의: `ddl-auto=validate`는 `Instant` 필드와 `timestamp` 컬럼의 차이를 잡지 못한다. `TimeZoneTest`가 잡는다.
+- `shedlock` 테이블은 예외다. ShedLock이 DB의 시계(UTC)로 직접 읽고 쓴다.
+- 기존 값의 변환은 `V11`이 했다. 그 값은 한국 시간의 벽시계 숫자였다 (`using ... at time zone 'Asia/Seoul'`).
+  `using`을 빼면 PostgreSQL이 접속의 시간대로 읽는다. 접속마다 결과가 달라진다.
+
 ## DB 마이그레이션
 
 스키마는 Flyway가 관리한다. Hibernate는 엔티티와 DB가 일치하는지 검증만 한다 (`ddl-auto=validate`).
@@ -787,6 +820,7 @@ where id = any(array(
 | `V8__outbox_message_retry.sql` | 보낼 편지함 메시지의 실패 횟수와 다음 시도 시각(`attempts`, `next_attempt_at`) |
 | `V9__create_shedlock.sql` | 주기 작업의 잠금 테이블(`shedlock`). ShedLock이 정한 형식이다 |
 | `V10__cleanup_indexes.sql` | 정리 작업이 지울 행을 찾는 인덱스 (`refresh_tokens.expires_at`, `outbox_messages.published_at`) |
+| `V11__timestamps_to_timestamptz.sql` | 시각 컬럼의 타입을 `timestamp`에서 `timestamptz`로 변경. 기존 값은 한국 시간으로 읽어서 순간으로 바꾼다 |
 
 스키마를 바꾸는 절차:
 
@@ -794,6 +828,7 @@ where id = any(array(
 2. 다음 번호의 새 파일을 `core/src/main/resources/db/migration/`에 추가한다.
 
 - 주의: 이미 적용된 V 파일은 수정하지 않는다. 체크섬이 달라져 서버가 시작하지 않는다.
+- 시각 컬럼은 `timestamp(6) with time zone`으로 만든다. 엔티티의 필드는 `Instant`로 둔다 (위 "시각").
 
 ## 테스트
 

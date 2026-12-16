@@ -1,5 +1,6 @@
 package io.github.qkqnfld.information_management.memo.presentation
 
+import io.github.qkqnfld.information_management.common.presentation.toKoreaTime
 import io.github.qkqnfld.information_management.memo.domain.Memo
 import jakarta.validation.constraints.NotBlank
 import jakarta.validation.constraints.Size
@@ -44,7 +45,7 @@ data class MemoResponse(
                 title = memo.title,
                 content = memo.content,
                 tags = memo.tags.map { it.name },
-                createdAt = memo.createdAt,
+                createdAt = memo.createdAt.toKoreaTime(),
             )
         }
     }

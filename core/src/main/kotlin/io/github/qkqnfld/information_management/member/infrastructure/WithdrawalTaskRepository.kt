@@ -6,7 +6,7 @@ import io.github.qkqnfld.information_management.member.domain.WithdrawalTaskStat
 import org.springframework.data.jpa.repository.JpaRepository
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
-import java.time.LocalDateTime
+import java.time.Instant
 
 interface WithdrawalTaskRepository : JpaRepository<WithdrawalTask, Long> {
 
@@ -29,8 +29,8 @@ interface WithdrawalTaskRepository : JpaRepository<WithdrawalTask, Long> {
         nativeQuery = true,
     )
     fun findNextForProcessing(
-        @Param("now") now: LocalDateTime,
-        @Param("staleBefore") staleBefore: LocalDateTime,
+        @Param("now") now: Instant,
+        @Param("staleBefore") staleBefore: Instant,
     ): WithdrawalTask?
 
     /**

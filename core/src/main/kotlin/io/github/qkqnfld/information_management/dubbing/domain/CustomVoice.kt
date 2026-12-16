@@ -6,7 +6,7 @@ import jakarta.persistence.GeneratedValue
 import jakarta.persistence.GenerationType
 import jakarta.persistence.Id
 import jakarta.persistence.Table
-import java.time.LocalDateTime
+import java.time.Instant
 
 /**
  * 내 목소리: 회원이 녹음 파일로 복제한 목소리. 회원당 1개만 등록할 수 있다.
@@ -33,12 +33,12 @@ class CustomVoice(
 
     /** 목소리 주인이 복제에 동의한 시각 (동의 기록) */
     @Column(nullable = false)
-    val consentedAt: LocalDateTime,
+    val consentedAt: Instant,
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
     val id: Long = 0,
 
     @Column(nullable = false)
-    val createdAt: LocalDateTime = LocalDateTime.now(),
+    val createdAt: Instant = Instant.now(),
 )

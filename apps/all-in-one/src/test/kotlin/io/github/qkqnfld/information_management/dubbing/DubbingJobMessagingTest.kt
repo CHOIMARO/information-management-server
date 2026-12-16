@@ -42,7 +42,7 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.testcontainers.rabbitmq.RabbitMQContainer
 import java.time.Duration
-import java.time.LocalDateTime
+import java.time.Instant
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -261,7 +261,7 @@ class DubbingJobMessagingTest {
 
             // 큐를 만든다. 다음 시도 시각이 지나면 남은 메시지가 나간다.
             amqpAdmin.declareQueue(QueueBuilder.durable(missingQueue).build())
-            outbox.publishPending(now = LocalDateTime.now().plusMinutes(1))
+            outbox.publishPending(now = Instant.now().plus(Duration.ofMinutes(1)))
 
             assertNotNull(outboxMessageRepository.findByIdOrNull(blocked.id)?.publishedAt, "큐가 생긴 뒤에도 메시지가 나가지 않았다")
             assertEquals("큐를 기다리는 메시지", rabbitTemplate.receiveAndConvert(missingQueue, RECEIVE_TIMEOUT_MS))

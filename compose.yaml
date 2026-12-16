@@ -22,6 +22,7 @@ x-server: &server
     # 브로커도 서비스 이름(rabbitmq)으로 접근한다. 이 값이 없으면 서버는 localhost(그 컨테이너 자신)로 접속을 시도한다.
     # 포트와 계정은 core-defaults.properties의 기본값을 쓴다. 그 값은 아래 rabbitmq 서비스의 값과 같다.
     SPRING_RABBITMQ_HOST: rabbitmq
+    # 로그에 찍히는 시각의 시간대다. 저장하는 시각(순간)과 응답의 시각(한국 시간으로 고정)은 이 값과 상관없다.
     TZ: Asia/Seoul
     # JWT 서명 키: 필수. 없으면 서버가 시작하지 않는다. 예: JWT_SECRET=$(openssl rand -base64 48) docker compose up -d
     # ':?'(없으면 오류) 대신 빈 값을 넘긴다. ':?'는 'docker compose up -d db'까지 막기 때문이다.

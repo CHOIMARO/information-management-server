@@ -5,7 +5,8 @@ import io.github.qkqnfld.information_management.member.domain.RefreshToken
 import io.github.qkqnfld.information_management.member.infrastructure.RefreshTokenRepository
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
-import java.time.LocalDateTime
+import java.time.Duration
+import java.time.Instant
 import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertNotNull
@@ -27,8 +28,8 @@ class RefreshTokenCleanupTest {
 
     @Test
     fun `만료된 토큰만 삭제되고 유효한 토큰은 남는다`() {
-        val expired = refreshTokenRepository.save(token(expiresAt = LocalDateTime.now().minusDays(1)))
-        val valid = refreshTokenRepository.save(token(expiresAt = LocalDateTime.now().plusDays(30)))
+        val expired = refreshTokenRepository.save(token(expiresAt = Instant.now().minus(Duration.ofDays(1))))
+        val valid = refreshTokenRepository.save(token(expiresAt = Instant.now().plus(Duration.ofDays(30))))
 
         authService.deleteExpiredRefreshTokens()
 
@@ -36,7 +37,7 @@ class RefreshTokenCleanupTest {
         assertNotNull(refreshTokenRepository.findByTokenHash(valid.tokenHash), "유효한 토큰은 남아 있어야 한다")
     }
 
-    private fun token(expiresAt: LocalDateTime) = RefreshToken(
+    private fun token(expiresAt: Instant) = RefreshToken(
         tokenHash = RefreshToken.hash("token-${System.nanoTime()}"),
         memberId = 1L,
         familyId = UUID.randomUUID().toString(),

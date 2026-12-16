@@ -26,7 +26,8 @@ import org.springframework.stereotype.Component
 import org.springframework.test.context.bean.override.mockito.MockitoBean
 import java.lang.reflect.Method
 import java.sql.Timestamp
-import java.time.LocalDateTime
+import java.time.Duration
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -208,7 +209,7 @@ class SchedulerLockTest {
         tokenHash = RefreshToken.hash("lock-test-${System.nanoTime()}"),
         memberId = 1L,
         familyId = UUID.randomUUID().toString(),
-        expiresAt = LocalDateTime.now().minusDays(1),
+        expiresAt = Instant.now().minus(Duration.ofDays(1)),
     )
 
     /** 접수한 지 30초가 지났는데 아무도 처리하지 않은 작업을 만든다 (점검의 기준은 20초, 작업의 기한은 2분). */
@@ -222,7 +223,7 @@ class SchedulerLockTest {
             """,
             Long::class.java,
             testMembers.newMemberId(),
-            Timestamp.valueOf(LocalDateTime.now().minusSeconds(30)),
+            Timestamp.from(Instant.now().minusSeconds(30)),
         )!!
     }
 

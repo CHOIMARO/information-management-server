@@ -5,7 +5,7 @@ import org.springframework.data.jpa.repository.JpaRepository
 import org.springframework.data.jpa.repository.Modifying
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
-import java.time.LocalDateTime
+import java.time.Instant
 
 interface OutboxMessageRepository : JpaRepository<OutboxMessage, Long> {
 
@@ -29,7 +29,7 @@ interface OutboxMessageRepository : JpaRepository<OutboxMessage, Long> {
         """,
         nativeQuery = true,
     )
-    fun findDueForUpdate(@Param("now") now: LocalDateTime, @Param("limit") limit: Int): List<OutboxMessage>
+    fun findDueForUpdate(@Param("now") now: Instant, @Param("limit") limit: Int): List<OutboxMessage>
 
     /**
      * 기준 시각보다 먼저 보낸 메시지를 가장 오래된 것부터 limit개까지 지우고, 지운 행의 수를 돌려준다.
@@ -57,7 +57,7 @@ interface OutboxMessageRepository : JpaRepository<OutboxMessage, Long> {
         """,
         nativeQuery = true,
     )
-    fun deletePublishedChunk(@Param("before") before: LocalDateTime, @Param("limit") limit: Int): Int
+    fun deletePublishedChunk(@Param("before") before: Instant, @Param("limit") limit: Int): Int
 
     /**
      * 아직 보내지 않은 메시지의 수와 그 가운데 가장 먼저 저장한 시각 (지표용, OutboxBacklog).

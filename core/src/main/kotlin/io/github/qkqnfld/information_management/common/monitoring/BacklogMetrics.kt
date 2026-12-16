@@ -9,7 +9,7 @@ import org.springframework.beans.factory.annotation.Value
 import org.springframework.scheduling.annotation.Scheduled
 import org.springframework.stereotype.Component
 import java.time.Duration
-import java.time.LocalDateTime
+import java.time.Instant
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
@@ -109,7 +109,7 @@ class BacklogMetrics(
 
         fun size(): Double = fresh()?.size?.toDouble() ?: Double.NaN
 
-        fun oldestAgeSeconds(now: LocalDateTime = LocalDateTime.now()): Double {
+        fun oldestAgeSeconds(now: Instant = Instant.now()): Double {
             val backlog = fresh() ?: return Double.NaN
             val oldest = backlog.oldestCreatedAt ?: return 0.0
             // 다른 서버가 방금 넣은 일은 시계 차이로 미래의 시각일 수 있다. 음수를 내지 않는다.

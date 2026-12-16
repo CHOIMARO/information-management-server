@@ -1,5 +1,6 @@
 package io.github.qkqnfld.information_management.dubbing.presentation
 
+import io.github.qkqnfld.information_management.common.presentation.toKoreaTime
 import io.github.qkqnfld.information_management.dubbing.domain.CustomVoice
 import io.github.qkqnfld.information_management.dubbing.domain.PresetVoice
 import io.swagger.v3.oas.annotations.media.Schema
@@ -70,7 +71,7 @@ data class CustomVoiceResponse(
 ) {
     companion object {
         fun from(voice: CustomVoice): CustomVoiceResponse {
-            return CustomVoiceResponse(id = voice.id, name = voice.name, createdAt = voice.createdAt)
+            return CustomVoiceResponse(id = voice.id, name = voice.name, createdAt = voice.createdAt.toKoreaTime())
         }
     }
 }

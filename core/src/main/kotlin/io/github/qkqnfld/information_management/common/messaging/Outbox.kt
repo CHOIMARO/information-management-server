@@ -7,7 +7,8 @@ import org.springframework.context.ApplicationEventPublisher
 import org.springframework.stereotype.Component
 import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
-import java.time.LocalDateTime
+import java.time.Duration
+import java.time.Instant
 
 /**
  * 보낼 편지함 (아웃박스 패턴, 메시지 큐 실습 5단계).
@@ -77,7 +78,7 @@ class Outbox(
      * @return 보낼 때가 된 메시지가 더 남았을 수 있으면 true
      */
     @Transactional
-    fun publishPending(now: LocalDateTime = LocalDateTime.now()): Boolean {
+    fun publishPending(now: Instant = Instant.now()): Boolean {
         val messages = outboxMessageRepository.findDueForUpdate(now, BATCH_SIZE)
         if (messages.isEmpty()) return false
 
@@ -126,8 +127,8 @@ class Outbox(
      * @return 지운 메시지의 수
      */
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
-    fun deleteOldPublished(now: LocalDateTime = LocalDateTime.now()): Long {
-        val before = now.minusDays(retentionDays)
+    fun deleteOldPublished(now: Instant = Instant.now()): Long {
+        val before = now.minus(Duration.ofDays(retentionDays))
         return chunkedDeleter.deleteAll("outbox-messages") { limit ->
             outboxMessageRepository.deletePublishedChunk(before, limit)
         }

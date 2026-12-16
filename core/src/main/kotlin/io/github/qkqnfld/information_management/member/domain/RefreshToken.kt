@@ -8,7 +8,7 @@ import jakarta.persistence.Id
 import jakarta.persistence.Table
 import java.security.MessageDigest
 import java.time.Duration
-import java.time.LocalDateTime
+import java.time.Instant
 
 /**
  * refresh 토큰 한 개 (서버 DB에 저장하는 로그인 상태).
@@ -38,7 +38,7 @@ class RefreshToken(
 
     /** 이 시각이 지나면 재발급 불가 = 재로그인 필요. 교체할 때마다 새 토큰은 다시 30일을 받는다. */
     @Column(nullable = false)
-    val expiresAt: LocalDateTime,
+    val expiresAt: Instant,
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -47,21 +47,21 @@ class RefreshToken(
 
     /** 이 토큰으로 새 토큰을 받은 시각. null이면 아직 교체되지 않은 최신 토큰이다. */
     @Column
-    var rotatedAt: LocalDateTime? = null
+    var rotatedAt: Instant? = null
         protected set
 
     val isRotated: Boolean get() = rotatedAt != null
 
-    fun isExpired(now: LocalDateTime = LocalDateTime.now()): Boolean = expiresAt.isBefore(now)
+    fun isExpired(now: Instant = Instant.now()): Boolean = expiresAt.isBefore(now)
 
     /** 교체됨으로 표시한다. 이미 교체된 토큰에는 다시 표시하지 않는다 (처음 교체 시각이 유예 시간의 기준이다). */
-    fun markRotated(now: LocalDateTime = LocalDateTime.now()) {
+    fun markRotated(now: Instant = Instant.now()) {
         check(rotatedAt == null) { "이미 교체된 토큰입니다" }
         rotatedAt = now
     }
 
     /** 교체된 지 grace 이내인지. 교체되지 않은 토큰이면 false다. */
-    fun isWithinReuseGrace(grace: Duration, now: LocalDateTime = LocalDateTime.now()): Boolean {
+    fun isWithinReuseGrace(grace: Duration, now: Instant = Instant.now()): Boolean {
         val rotated = rotatedAt ?: return false
         return !now.isAfter(rotated.plus(grace))
     }

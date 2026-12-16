@@ -7,7 +7,7 @@ import jakarta.persistence.GenerationType
 import jakarta.persistence.Id
 import jakarta.persistence.Table
 import java.time.Duration
-import java.time.LocalDateTime
+import java.time.Instant
 
 /**
  * 보낼 편지함에 든 메시지 하나. 브로커로 보낼 메시지를 DB에 기록한 것이다.
@@ -32,12 +32,12 @@ class OutboxMessage(
     val id: Long = 0,
 
     @Column(nullable = false)
-    val createdAt: LocalDateTime = LocalDateTime.now(),
+    val createdAt: Instant = Instant.now(),
 ) {
 
     /** 브로커로 보낸 시각. 아직 보내지 않았으면 null이다. */
     @Column
-    var publishedAt: LocalDateTime? = null
+    var publishedAt: Instant? = null
         protected set
 
     /** 보내지 못한 횟수. 재시도 간격을 정할 때 쓴다. */
@@ -50,11 +50,11 @@ class OutboxMessage(
      * 보내지 못하면 뒤로 미룬다. 그동안 전달자는 이 메시지를 읽지 않고 다른 메시지를 보낸다.
      */
     @Column(nullable = false)
-    var nextAttemptAt: LocalDateTime = createdAt
+    var nextAttemptAt: Instant = createdAt
         protected set
 
     /** 브로커로 보낸 메시지에 표시한다. 표시한 메시지는 전달자가 다시 읽지 않는다. */
-    fun markPublished(now: LocalDateTime = LocalDateTime.now()) {
+    fun markPublished(now: Instant = Instant.now()) {
         publishedAt = now
     }
 
@@ -66,7 +66,7 @@ class OutboxMessage(
      * 포기하지는 않는다. 메시지를 버리면 "저장한 메시지는 반드시 나간다"는 약속이 깨진다.
      * 원인을 고치면(예: 큐를 만든다) 다음 시도에서 나간다.
      */
-    fun markFailed(now: LocalDateTime = LocalDateTime.now()) {
+    fun markFailed(now: Instant = Instant.now()) {
         attempts += 1
         nextAttemptAt = now.plus(backoff(attempts))
     }

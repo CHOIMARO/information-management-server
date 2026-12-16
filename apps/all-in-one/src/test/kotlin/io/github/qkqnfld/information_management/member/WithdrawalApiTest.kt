@@ -33,7 +33,7 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import org.springframework.web.client.RestClientException
-import java.time.LocalDateTime
+import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -165,7 +165,7 @@ class WithdrawalApiTest {
             },
         )
         customVoiceRepository.save(
-            CustomVoice(memberId = memberId, name = "내 목소리", providerVoiceId = "uc_withdraw", consentedAt = LocalDateTime.now()),
+            CustomVoice(memberId = memberId, name = "내 목소리", providerVoiceId = "uc_withdraw", consentedAt = Instant.now()),
         )
 
         withdraw(login.access).andExpect(status().isNoContent)
@@ -211,7 +211,7 @@ class WithdrawalApiTest {
         assertEquals(WithdrawalTaskStatus.PENDING, kakaoTask.status)
         assertEquals(1, kakaoTask.attempts)
         assertEquals("카카오 장애", kakaoTask.lastError)
-        assertTrue(kakaoTask.nextAttemptAt.isAfter(LocalDateTime.now()), "다음 시도는 간격을 두고 한다")
+        assertTrue(kakaoTask.nextAttemptAt.isAfter(Instant.now()), "다음 시도는 간격을 두고 한다")
         assertEquals(login.providerId, kakaoTask.target, "다시 시도할 수 있게 대상을 남긴다")
         assertNull(kakaoTask.completedAt)
     }

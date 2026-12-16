@@ -20,7 +20,7 @@ import org.springframework.transaction.IllegalTransactionStateException
 import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.support.TransactionTemplate
 import java.time.Duration
-import java.time.LocalDateTime
+import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -185,7 +185,7 @@ class OutboxTest {
 
         // 원인을 고쳤고(예: 큐를 만들었다) 다음 시도 시각이 지났다
         rejectedPayloads.clear()
-        outbox.publishPending(now = LocalDateTime.now().plusMinutes(1))
+        outbox.publishPending(now = Instant.now().plus(Duration.ofMinutes(1)))
 
         assertEquals(listOf("큐가 없는 메시지", "큐가 없는 메시지"), sentPayloads)
         assertEquals(emptyList(), unpublishedPayloads())
@@ -207,7 +207,7 @@ class OutboxTest {
 
     @Test
     fun `실패가 이어지면 다시 보내는 간격을 두 배씩 늘리고 5분을 넘기지 않는다`() {
-        val now = LocalDateTime.of(2026, 1, 1, 0, 0)
+        val now = Instant.parse("2026-01-01T00:00:00Z")
         val message = OutboxMessage(destination = QUEUE, payload = "계속 실패", createdAt = now)
 
         val delays = List(8) {

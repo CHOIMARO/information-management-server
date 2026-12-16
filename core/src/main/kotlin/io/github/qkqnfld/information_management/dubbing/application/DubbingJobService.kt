@@ -21,7 +21,7 @@ import org.springframework.data.repository.findByIdOrNull
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
 import java.time.Duration
-import java.time.LocalDateTime
+import java.time.Instant
 
 /**
  * 더빙 작업의 생성·조회·삭제와 상태 변경을 담당한다 (트랜잭션 경계).
@@ -144,10 +144,10 @@ class DubbingJobService(
      *
      * 한 번에 찾는 개수에 한도를 둔다. 메시지를 한꺼번에 쏟아 넣지 않기 위해서다.
      */
-    fun findStuckJobIds(now: LocalDateTime = LocalDateTime.now()): List<Long> {
+    fun findStuckJobIds(now: Instant = Instant.now()): List<Long> {
         return dubbingJobRepository.findStuckJobIds(
             pendingIdleBefore = now.minusSeconds(pendingIdleSeconds),
-            staleBefore = now.minusMinutes(staleAfterMinutes),
+            staleBefore = now.minus(Duration.ofMinutes(staleAfterMinutes)),
             expiredBefore = now.minus(deadline),
             limit = REPUBLISH_BATCH_SIZE,
         )
@@ -170,10 +170,10 @@ class DubbingJobService(
      * @return FAILED로 끝낸 작업의 수
      */
     @Transactional
-    fun failExpiredJobs(now: LocalDateTime = LocalDateTime.now()): Int {
+    fun failExpiredJobs(now: Instant = Instant.now()): Int {
         val jobs = dubbingJobRepository.findExpiredForUpdate(
             expiredBefore = now.minus(deadline),
-            staleBefore = now.minusMinutes(staleAfterMinutes),
+            staleBefore = now.minus(Duration.ofMinutes(staleAfterMinutes)),
             limit = EXPIRE_BATCH_SIZE,
         )
         if (jobs.isEmpty()) return 0
@@ -206,11 +206,11 @@ class DubbingJobService(
      *   작업이 없는 경우, 이미 다른 쪽이 가져간 경우, 아직 다음 시도 시각이 아닌 경우, 기한이 지난 경우다
      */
     @Transactional
-    fun claim(jobId: Long, redelivered: Boolean, now: LocalDateTime = LocalDateTime.now()): DubbingTask? {
+    fun claim(jobId: Long, redelivered: Boolean, now: Instant = Instant.now()): DubbingTask? {
         val job = if (redelivered) {
             dubbingJobRepository.findUnfinishedByIdForUpdate(jobId)
         } else {
-            dubbingJobRepository.findClaimableByIdForUpdate(jobId, staleBefore = now.minusMinutes(staleAfterMinutes))
+            dubbingJobRepository.findClaimableByIdForUpdate(jobId, staleBefore = now.minus(Duration.ofMinutes(staleAfterMinutes)))
         } ?: return null
         if (job.isExpired(deadline, now)) {
             // 새 시도를 시작하지 않는다. 이 메시지는 끝낸다.
@@ -231,7 +231,7 @@ class DubbingJobService(
     }
 
     /** 잠근 작업을 PROCESSING으로 바꾸고 사본을 만든다. 처리할 수 없는 작업이면 FAILED로 끝내고 null을 반환한다. */
-    private fun startProcessing(job: DubbingJob, now: LocalDateTime): DubbingTask? {
+    private fun startProcessing(job: DubbingJob, now: Instant): DubbingTask? {
         // PROCESSING에 멈춰 있던 작업이 이미 한도만큼 시도했다면 더는 시도하지 않는다
         if (!job.hasAttemptsLeft(maxAttempts)) {
             fail(job, REASON_ATTEMPTS, "재시도 한도를 넘었습니다", now)
@@ -306,7 +306,7 @@ class DubbingJobService(
         attempt: Int,
         reason: String,
         retryable: Boolean,
-        now: LocalDateTime = LocalDateTime.now(),
+        now: Instant = Instant.now(),
     ) {
         val job = dubbingJobRepository.findUnfinishedByIdForUpdate(jobId)
         if (job == null || !job.isCurrentAttempt(attempt)) {
@@ -330,7 +330,7 @@ class DubbingJobService(
     }
 
     /** 작업을 FAILED로 끝내고, 끝난 이유를 지표로 센다. 작업을 FAILED로 끝내는 곳은 모두 이 메서드를 거친다. */
-    private fun fail(job: DubbingJob, metricReason: String, reason: String, now: LocalDateTime) {
+    private fun fail(job: DubbingJob, metricReason: String, reason: String, now: Instant) {
         job.fail(reason, now)
         failedCounters.getValue(metricReason).increment()
     }

@@ -7,7 +7,8 @@ import org.junit.jupiter.api.AfterEach
 import org.springframework.beans.factory.annotation.Autowired
 import org.springframework.boot.test.context.SpringBootTest
 import org.springframework.data.repository.findByIdOrNull
-import java.time.LocalDateTime
+import java.time.Duration
+import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -37,9 +38,9 @@ class OutboxCleanupTest {
 
     @Test
     fun `보낸 지 보관 기간이 지난 메시지만 지운다`() {
-        val now = LocalDateTime.now()
-        val publishedLongAgo = save(createdAt = now.minusDays(8), publishedAt = now.minusDays(8))
-        val publishedRecently = save(createdAt = now.minusDays(6), publishedAt = now.minusDays(6))
+        val now = Instant.now()
+        val publishedLongAgo = save(createdAt = now.minus(Duration.ofDays(8)), publishedAt = now.minus(Duration.ofDays(8)))
+        val publishedRecently = save(createdAt = now.minus(Duration.ofDays(6)), publishedAt = now.minus(Duration.ofDays(6)))
 
         outbox.deleteOldPublished()
 
@@ -50,7 +51,7 @@ class OutboxCleanupTest {
     @Test
     fun `아직 보내지 않은 메시지는 오래되어도 지우지 않는다`() {
         // 브로커가 오래 꺼져 있어서 30일 동안 나가지 못한 메시지다. 전달자가 보내야 하므로 지우면 안 된다.
-        val unpublished = save(createdAt = LocalDateTime.now().minusDays(30), publishedAt = null)
+        val unpublished = save(createdAt = Instant.now().minus(Duration.ofDays(30)), publishedAt = null)
 
         outbox.deleteOldPublished()
 
@@ -60,15 +61,15 @@ class OutboxCleanupTest {
     @Test
     fun `오래전에 만들었어도 최근에 보낸 메시지는 지우지 않는다`() {
         // 기준은 만든 시각이 아니라 보낸 시각이다
-        val now = LocalDateTime.now()
-        val publishedLate = save(createdAt = now.minusDays(30), publishedAt = now.minusDays(1))
+        val now = Instant.now()
+        val publishedLate = save(createdAt = now.minus(Duration.ofDays(30)), publishedAt = now.minus(Duration.ofDays(1)))
 
         outbox.deleteOldPublished()
 
         assertNotNull(outboxMessageRepository.findByIdOrNull(publishedLate.id), "보낸 지 1일인 메시지는 남아야 한다")
     }
 
-    private fun save(createdAt: LocalDateTime, publishedAt: LocalDateTime?): OutboxMessage {
+    private fun save(createdAt: Instant, publishedAt: Instant?): OutboxMessage {
         val message = OutboxMessage(destination = "test.cleanup", payload = "정리 테스트", createdAt = createdAt)
         publishedAt?.let { message.markPublished(it) }
         return outboxMessageRepository.save(message).also { savedIds += it.id }

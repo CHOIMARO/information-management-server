@@ -6,7 +6,7 @@ import jakarta.persistence.GeneratedValue
 import jakarta.persistence.GenerationType
 import jakarta.persistence.Id
 import jakarta.persistence.Table
-import java.time.LocalDateTime
+import java.time.Instant
 
 /**
  * 회원 — "사람"만 표현한다.
@@ -34,7 +34,7 @@ class Member(
     val id: Long = 0,
 
     @Column(nullable = false)
-    val createdAt: LocalDateTime = LocalDateTime.now(),
+    val createdAt: Instant = Instant.now(),
 ) {
 
     /** 화면에 보이는 이름. 처음에는 SNS 닉네임이고, 마이 > [프로필 수정]에서 바꿀 수 있다. */

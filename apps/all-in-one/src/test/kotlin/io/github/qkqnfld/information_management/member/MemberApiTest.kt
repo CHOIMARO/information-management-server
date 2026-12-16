@@ -22,7 +22,8 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import java.sql.Timestamp
-import java.time.LocalDateTime
+import java.time.Duration
+import java.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -96,7 +97,7 @@ class MemberApiTest {
     private fun pretendRotatedMinutesAgo(refreshToken: String, minutes: Long) {
         jdbcTemplate.update(
             "update refresh_tokens set rotated_at = ? where token_hash = ?",
-            Timestamp.valueOf(LocalDateTime.now().minusMinutes(minutes)),
+            Timestamp.from(Instant.now().minus(Duration.ofMinutes(minutes))),
             RefreshToken.hash(refreshToken),
         )
     }
@@ -145,7 +146,7 @@ class MemberApiTest {
         // 만료가 하루 남은 토큰
         jdbcTemplate.update(
             "update refresh_tokens set expires_at = ? where token_hash = ?",
-            Timestamp.valueOf(LocalDateTime.now().plusDays(1)),
+            Timestamp.from(Instant.now().plus(Duration.ofDays(1))),
             RefreshToken.hash(old),
         )
 
@@ -153,7 +154,7 @@ class MemberApiTest {
 
         // 테스트 설정의 refresh 수명은 7일이다
         val newExpiresAt = refreshTokenRepository.findByTokenHash(RefreshToken.hash(new))!!.expiresAt
-        assertTrue(newExpiresAt.isAfter(LocalDateTime.now().plusDays(6)), "새 토큰은 만료 기간을 처음부터 다시 받는다")
+        assertTrue(newExpiresAt.isAfter(Instant.now().plus(Duration.ofDays(6))), "새 토큰은 만료 기간을 처음부터 다시 받는다")
     }
 
     @Test

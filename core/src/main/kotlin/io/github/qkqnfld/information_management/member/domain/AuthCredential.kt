@@ -9,7 +9,7 @@ import jakarta.persistence.GenerationType
 import jakarta.persistence.Id
 import jakarta.persistence.Table
 import jakarta.persistence.UniqueConstraint
-import java.time.LocalDateTime
+import java.time.Instant
 
 /**
  * 회원의 로그인 수단("문"). 한 회원이 여러 개를 가질 수 있다 (계정 연동).
@@ -42,7 +42,7 @@ class AuthCredential(
     val id: Long = 0,
 
     @Column(nullable = false)
-    val createdAt: LocalDateTime = LocalDateTime.now(),
+    val createdAt: Instant = Instant.now(),
 ) {
 
     /**

@@ -23,6 +23,17 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
 - 스키마는 Flyway가 관리한다 (`core/src/main/resources/db/migration/V*.sql`, `ddl-auto=validate`).
   스키마 변경 = 엔티티 수정 + 다음 번호의 새 V파일 추가. 이미 적용된 V파일은 절대 수정하지 않는다
   (체크섬 불일치로 서버가 뜨지 않음). 기존 개발 DB는 baseline-version=4로 베이스라인 처리됨.
+- 시각: 서버는 시각을 순간으로 저장하고 비교한다. 엔티티는 `Instant`, 컬럼은 `timestamptz`다 (V11). 지금 시각은 `Instant.now()`로 얻는다.
+  `LocalDateTime.now()`를 쓰지 않는다. 그 값은 벽시계의 숫자이고 프로그램의 시간대를 따른다.
+  api-server와 worker-server의 시간대가 다르면 두 프로그램이 같은 행의 시각을 9시간 다르게 본다 (기한, 점검, 재시도, 토큰 만료가 모두 틀린다).
+  한국 시간으로 바꾸는 곳은 응답 DTO뿐이다 (`:api`의 `common/presentation/KoreaTime.kt`, `toKoreaTime()`).
+  앱과의 약속은 "시간대 표시가 없는 한국 시간"이다 (`docs/app-api-guide.md`). 시간대는 그 파일에 적혀 있다. 프로그램의 기본 시간대를 쓰지 않는다.
+  cron 작업의 시간대도 코드에 적는다 (`@Scheduled(zone = "Asia/Seoul")`). 환경변수 TZ는 로그에 찍히는 시각에만 쓴다.
+  새 시각 컬럼은 `timestamp(6) with time zone`으로 만든다. `ddl-auto=validate`는 `Instant` 필드와 `timestamp` 컬럼의 차이를 잡지 못한다.
+  그 차이는 `TimeZoneTest`가 잡는다 (엔티티의 필드와 DB의 컬럼을 모두 확인한다).
+  그 테스트는 프로그램의 기본 시간대를 바꿔서 "두 프로그램의 시간대가 다른 상황"을 만든다.
+  shedlock 테이블은 예외다 (ShedLock이 DB의 시계로 직접 쓴다. `timestamp`, UTC).
+  테스트에서 시각을 옮길 때는 DB의 값에서 계산한다 (`created_at - interval '30 seconds'`). JdbcTemplate에 시각을 넘길 때는 `Timestamp.from(Instant)`를 쓴다.
 - 인증: JWT access 토큰 1시간(무상태) + refresh 토큰 30일(DB에 SHA-256 해시로 저장, RefreshToken 엔티티). 설정은 `common/security/`.
   재발급 = POST /auth/refresh: refresh 토큰 교체(rotation). 새 refresh를 주고 만료를 다시 30일로 잡는다.
   같은 로그인의 토큰은 familyId로 묶고, 교체된 토큰은 1분(jwt.refresh-reuse-grace-seconds)만 다시 받는다.
@@ -235,7 +246,7 @@ common/
 ├── exception/        # NotFoundException 등 도메인 예외의 공통 부모
 ├── messaging/        # MessagePublisher(브로커 발행), Outbox·OutboxRelay(아웃박스 패턴)
 ├── monitoring/       # BacklogSource(밀린 일을 세는 계약), BacklogMetrics(지표로 내보내기)
-└── presentation/     # ErrorResponse, GlobalExceptionHandler (횡단 관심사)
+└── presentation/     # ErrorResponse, GlobalExceptionHandler (횡단 관심사), KoreaTime(응답의 시각을 한국 시간으로)
 memo/
 ├── presentation/     # ~Controller, ~Request/~Response DTO
 ├── application/      # ~Service (@Transactional), 필요 시 ~Facade

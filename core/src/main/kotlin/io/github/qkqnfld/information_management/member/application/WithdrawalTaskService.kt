@@ -7,7 +7,8 @@ import org.springframework.beans.factory.annotation.Value
 import org.springframework.data.repository.findByIdOrNull
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Transactional
-import java.time.LocalDateTime
+import java.time.Duration
+import java.time.Instant
 
 /**
  * 탈퇴 후처리 작업의 상태 변경 (트랜잭션 경계). DubbingJobService의 Worker 전용 메서드와 같은 구조다.
@@ -26,8 +27,8 @@ class WithdrawalTaskService(
      * 엔티티 대신 값 사본을 반환한다. Worker는 트랜잭션 밖에서 일하기 때문이다.
      */
     @Transactional
-    fun claimNext(now: LocalDateTime = LocalDateTime.now()): WithdrawalWork? {
-        val task = withdrawalTaskRepository.findNextForProcessing(now, now.minusMinutes(staleAfterMinutes))
+    fun claimNext(now: Instant = Instant.now()): WithdrawalWork? {
+        val task = withdrawalTaskRepository.findNextForProcessing(now, now.minus(Duration.ofMinutes(staleAfterMinutes)))
             ?: return null
         // PROCESSING에 멈춰 있던 작업이 이미 한도만큼 시도했다면 더는 시도하지 않는다
         if (!task.hasAttemptsLeft(maxAttempts)) {

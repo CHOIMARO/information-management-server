@@ -1,5 +1,6 @@
 package io.github.qkqnfld.information_management.member.presentation
 
+import io.github.qkqnfld.information_management.common.presentation.toKoreaTime
 import io.github.qkqnfld.information_management.member.domain.AuthProvider
 import io.github.qkqnfld.information_management.member.domain.Member
 import jakarta.validation.constraints.NotBlank
@@ -37,7 +38,7 @@ data class MemberResponse(
                 nickname = member.nickname,
                 profileImageUrl = member.profileImageUrl,
                 providers = providers.map { it.name },
-                createdAt = member.createdAt,
+                createdAt = member.createdAt.toKoreaTime(),
             )
         }
     }

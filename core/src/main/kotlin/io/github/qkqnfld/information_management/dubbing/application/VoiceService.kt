@@ -14,7 +14,7 @@ import org.springframework.dao.DataIntegrityViolationException
 import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
-import java.time.LocalDateTime
+import java.time.Instant
 
 /**
  * 내 목소리(복제 목소리) 등록·조회·삭제.
@@ -47,7 +47,7 @@ class VoiceService(
      */
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
     fun register(memberId: Long, name: String, sample: ByteArray, filename: String, contentType: String?): CustomVoice {
-        val consentedAt = LocalDateTime.now()
+        val consentedAt = Instant.now()
         if (customVoiceRepository.existsByMemberId(memberId)) {
             throw CustomVoiceLimitExceededException()
         }

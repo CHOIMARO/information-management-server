@@ -9,7 +9,7 @@ import jakarta.persistence.GenerationType
 import jakarta.persistence.Id
 import jakarta.persistence.Table
 import java.time.Duration
-import java.time.LocalDateTime
+import java.time.Instant
 
 /**
  * 탈퇴 후처리 작업 하나. 회원 탈퇴 요청이 PENDING 상태로 만들고, WithdrawalTaskWorker가 처리한다.
@@ -38,7 +38,7 @@ class WithdrawalTask(
     val id: Long = 0,
 
     @Column(nullable = false)
-    val createdAt: LocalDateTime = LocalDateTime.now(),
+    val createdAt: Instant = Instant.now(),
 ) {
 
     /** 처리 대상. 뜻은 type마다 다르다 (WithdrawalTaskType 참고). 끝난 작업이면 null이다. */
@@ -57,7 +57,7 @@ class WithdrawalTask(
 
     /** 이 시각이 지나야 Worker가 이 작업을 가져간다. 실패할수록 간격이 길어진다. */
     @Column(nullable = false)
-    var nextAttemptAt: LocalDateTime = createdAt
+    var nextAttemptAt: Instant = createdAt
         protected set
 
     /** 마지막 실패 사유. 운영 확인용이다. */
@@ -66,15 +66,15 @@ class WithdrawalTask(
         protected set
 
     @Column
-    var startedAt: LocalDateTime? = null
+    var startedAt: Instant? = null
         protected set
 
     @Column
-    var completedAt: LocalDateTime? = null
+    var completedAt: Instant? = null
         protected set
 
     /** Worker가 처리를 시작한다. 처리 도중 서버가 멈춰 PROCESSING에 남은 작업도 여기로 온다. */
-    fun start(now: LocalDateTime = LocalDateTime.now()) {
+    fun start(now: Instant = Instant.now()) {
         check(status == WithdrawalTaskStatus.PENDING || status == WithdrawalTaskStatus.PROCESSING) {
             "시작할 수 없는 상태입니다: $status"
         }
@@ -84,7 +84,7 @@ class WithdrawalTask(
     }
 
     /** 처리를 마쳤다. 더는 필요 없는 개인정보(target)를 지운다. */
-    fun complete(now: LocalDateTime = LocalDateTime.now()) {
+    fun complete(now: Instant = Instant.now()) {
         check(status == WithdrawalTaskStatus.PROCESSING) { "완료할 수 없는 상태입니다: $status" }
         status = WithdrawalTaskStatus.COMPLETED
         target = null
@@ -96,7 +96,7 @@ class WithdrawalTask(
      * 실패했다. 대기 상태로 되돌리고 다음 시도 시각을 뒤로 미룬다.
      * 간격은 1, 2, 4, 8 ... 분으로 늘리고, 최대 6시간으로 제한한다 (지수 백오프).
      */
-    fun retryLater(reason: String, now: LocalDateTime = LocalDateTime.now()) {
+    fun retryLater(reason: String, now: Instant = Instant.now()) {
         check(status == WithdrawalTaskStatus.PROCESSING) { "재시도할 수 없는 상태입니다: $status" }
         status = WithdrawalTaskStatus.PENDING
         lastError = reason.take(MAX_ERROR_LENGTH)
@@ -106,7 +106,7 @@ class WithdrawalTask(
     /**
      * 재시도 한도를 넘었다. 운영자가 확인할 수 있게 target을 남긴다.
      */
-    fun fail(reason: String, now: LocalDateTime = LocalDateTime.now()) {
+    fun fail(reason: String, now: Instant = Instant.now()) {
         check(status == WithdrawalTaskStatus.PENDING || status == WithdrawalTaskStatus.PROCESSING) {
             "실패 처리할 수 없는 상태입니다: $status"
         }

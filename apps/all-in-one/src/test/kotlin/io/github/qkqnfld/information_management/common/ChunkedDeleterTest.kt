@@ -17,9 +17,8 @@ import org.springframework.transaction.PlatformTransactionManager
 import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
 import org.springframework.transaction.support.TransactionTemplate
-import java.sql.Timestamp
 import java.time.Duration
-import java.time.LocalDateTime
+import java.time.Instant
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
@@ -65,11 +64,11 @@ class ChunkedDeleterTest {
 
     /**
      * 다른 테스트가 남긴 "지울 행"을 먼저 지운다. 남아 있으면 조각의 수가 달라진다.
-     * 기준 시각은 서버의 시각으로 넘긴다. 서버는 시각을 시간대 없이 저장한다. DB의 now()와는 시간대가 다를 수 있다.
+     * expires_at은 순간(timestamptz)이다. 그래서 DB의 시계(now())와 바로 비교한다.
      */
     @BeforeEach
     fun deleteLeftovers() {
-        jdbcTemplate.update("delete from refresh_tokens where expires_at < ?", Timestamp.valueOf(LocalDateTime.now()))
+        jdbcTemplate.update("delete from refresh_tokens where expires_at < now()")
         outbox.deleteOldPublished()
     }
 
@@ -81,7 +80,7 @@ class ChunkedDeleterTest {
     @Test
     fun `조각의 크기보다 많은 행을 여러 조각으로 나눠서 모두 지운다`() {
         val tokens = saveExpiredTokens(5)
-        val now = LocalDateTime.now()
+        val now = Instant.now()
         val chunks = mutableListOf<Int>()
 
         val deleted = deleter(chunkSize = 2).deleteAll("test") { limit ->
@@ -97,7 +96,7 @@ class ChunkedDeleterTest {
     @Test
     fun `지울 행의 수가 조각의 크기로 나누어떨어지면 빈 조각을 한 번 더 확인하고 끝낸다`() {
         val tokens = saveExpiredTokens(4)
-        val now = LocalDateTime.now()
+        val now = Instant.now()
         val chunks = mutableListOf<Int>()
 
         deleter(chunkSize = 2).deleteAll("test") { limit ->
@@ -112,7 +111,7 @@ class ChunkedDeleterTest {
     @Test
     fun `조각 하나가 실패해도 앞에서 지운 조각은 남는다`() {
         val tokens = saveExpiredTokens(5)
-        val now = LocalDateTime.now()
+        val now = Instant.now()
         var calls = 0
 
         assertFailsWith<IllegalStateException> {
@@ -133,7 +132,7 @@ class ChunkedDeleterTest {
     fun `시간 한도를 넘으면 멈추고 다시 부르면 가장 오래된 것부터 이어서 지운다`() {
         // tokens[0]이 가장 오래전에 만료된 토큰이다
         val tokens = saveExpiredTokens(5)
-        val now = LocalDateTime.now()
+        val now = Instant.now()
         // 시간 한도가 0이다. 조각 하나를 지우면 한도를 넘는다
         val limited = deleter(chunkSize = 2, maxDuration = Duration.ZERO)
         val deleteChunk = { limit: Int -> refreshTokenRepository.deleteExpiredChunk(now, limit) }
@@ -151,7 +150,7 @@ class ChunkedDeleterTest {
     @Test
     fun `부르는 쪽에 트랜잭션이 있어도 조각은 따로 커밋된다`() {
         val tokens = saveExpiredTokens(3)
-        val now = LocalDateTime.now()
+        val now = Instant.now()
 
         TransactionTemplate(transactionManager).execute { outer ->
             deleter(chunkSize = 2).deleteAll("test") { limit -> refreshTokenRepository.deleteExpiredChunk(now, limit) }
@@ -175,8 +174,8 @@ class ChunkedDeleterTest {
         // 정리 메서드에 트랜잭션이 걸려 있으면 정리가 도는 내내 그 트랜잭션이 열려 있다. 조각으로 나눈 목적과 반대다.
         // 이것은 밖에서 관찰하기 어렵다. 그래서 선언을 확인한다
         for (method in listOf(
-            AuthService::class.java.getMethod("deleteExpiredRefreshTokens", LocalDateTime::class.java),
-            Outbox::class.java.getMethod("deleteOldPublished", LocalDateTime::class.java),
+            AuthService::class.java.getMethod("deleteExpiredRefreshTokens", Instant::class.java),
+            Outbox::class.java.getMethod("deleteOldPublished", Instant::class.java),
         )) {
             assertEquals(
                 Propagation.NOT_SUPPORTED,
@@ -218,13 +217,13 @@ class ChunkedDeleterTest {
 
     @Test
     fun `보낸 지 오래된 메시지를 오래된 것부터 조각으로 지우고 보내지 않은 메시지는 남긴다`() {
-        val now = LocalDateTime.now()
-        val before = now.minusDays(7)
-        val old10 = saveMessage(createdAt = now.minusDays(10), publishedAt = now.minusDays(10))
-        val old8 = saveMessage(createdAt = now.minusDays(8), publishedAt = now.minusDays(8))
-        val old9 = saveMessage(createdAt = now.minusDays(9), publishedAt = now.minusDays(9))
-        val recent = saveMessage(createdAt = now.minusDays(1), publishedAt = now.minusDays(1))
-        val unpublished = saveMessage(createdAt = now.minusDays(30), publishedAt = null)
+        val now = Instant.now()
+        val before = now.minus(Duration.ofDays(7))
+        val old10 = saveMessage(createdAt = now.minus(Duration.ofDays(10)), publishedAt = now.minus(Duration.ofDays(10)))
+        val old8 = saveMessage(createdAt = now.minus(Duration.ofDays(8)), publishedAt = now.minus(Duration.ofDays(8)))
+        val old9 = saveMessage(createdAt = now.minus(Duration.ofDays(9)), publishedAt = now.minus(Duration.ofDays(9)))
+        val recent = saveMessage(createdAt = now.minus(Duration.ofDays(1)), publishedAt = now.minus(Duration.ofDays(1)))
+        val unpublished = saveMessage(createdAt = now.minus(Duration.ofDays(30)), publishedAt = null)
         val chunk = { TransactionTemplate(transactionManager).execute { outboxMessageRepository.deletePublishedChunk(before, 2) } }
 
         assertEquals(2, chunk())
@@ -246,14 +245,14 @@ class ChunkedDeleterTest {
      * (정렬하지 않아도 저장한 순서대로 읽히기 때문이다).
      */
     private fun saveExpiredTokens(count: Int): List<RefreshToken> {
-        val now = LocalDateTime.now()
+        val now = Instant.now()
         return (0 until count).reversed().map { index ->
             refreshTokenRepository.save(
                 RefreshToken(
                     tokenHash = RefreshToken.hash("chunk-test-${System.nanoTime()}-$index"),
                     memberId = 1L,
                     familyId = UUID.randomUUID().toString(),
-                    expiresAt = now.minusDays((count - index).toLong()),
+                    expiresAt = now.minus(Duration.ofDays((count - index).toLong())),
                 ),
             )
         }.sortedBy { it.expiresAt }
@@ -264,7 +263,7 @@ class ChunkedDeleterTest {
 
     private fun remaining(tokens: List<RefreshToken>): Int = remainingIds(tokens).size
 
-    private fun saveMessage(createdAt: LocalDateTime, publishedAt: LocalDateTime?): OutboxMessage {
+    private fun saveMessage(createdAt: Instant, publishedAt: Instant?): OutboxMessage {
         val message = OutboxMessage(destination = "test.cleanup", payload = "조각 삭제 테스트", createdAt = createdAt)
         publishedAt?.let { message.markPublished(it) }
         return outboxMessageRepository.save(message).also { savedMessageIds += it.id }

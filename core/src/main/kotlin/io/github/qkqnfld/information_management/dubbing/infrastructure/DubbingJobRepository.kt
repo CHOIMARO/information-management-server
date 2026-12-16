@@ -8,7 +8,7 @@ import org.springframework.data.domain.Pageable
 import org.springframework.data.jpa.repository.JpaRepository
 import org.springframework.data.jpa.repository.Query
 import org.springframework.data.repository.query.Param
-import java.time.LocalDateTime
+import java.time.Instant
 
 interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
 
@@ -47,9 +47,9 @@ interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
         nativeQuery = true,
     )
     fun findStuckJobIds(
-        @Param("pendingIdleBefore") pendingIdleBefore: LocalDateTime,
-        @Param("staleBefore") staleBefore: LocalDateTime,
-        @Param("expiredBefore") expiredBefore: LocalDateTime,
+        @Param("pendingIdleBefore") pendingIdleBefore: Instant,
+        @Param("staleBefore") staleBefore: Instant,
+        @Param("expiredBefore") expiredBefore: Instant,
         @Param("limit") limit: Int,
     ): List<Long>
 
@@ -75,8 +75,8 @@ interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
         nativeQuery = true,
     )
     fun findExpiredForUpdate(
-        @Param("expiredBefore") expiredBefore: LocalDateTime,
-        @Param("staleBefore") staleBefore: LocalDateTime,
+        @Param("expiredBefore") expiredBefore: Instant,
+        @Param("staleBefore") staleBefore: Instant,
         @Param("limit") limit: Int,
     ): List<DubbingJob>
 
@@ -101,7 +101,7 @@ interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
     )
     fun findClaimableByIdForUpdate(
         @Param("id") id: Long,
-        @Param("staleBefore") staleBefore: LocalDateTime,
+        @Param("staleBefore") staleBefore: Instant,
     ): DubbingJob?
 
     /**

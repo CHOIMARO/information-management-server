@@ -25,7 +25,7 @@ import org.springframework.stereotype.Service
 import org.springframework.transaction.annotation.Propagation
 import org.springframework.transaction.annotation.Transactional
 import java.time.Duration
-import java.time.LocalDateTime
+import java.time.Instant
 import java.util.UUID
 
 /** 로그인/재발급이 발급하는 토큰 한 쌍. */
@@ -202,7 +202,7 @@ class AuthService(
      */
     @Transactional(noRollbackFor = [InvalidRefreshTokenException::class])
     fun refresh(refreshToken: String): AuthTokens {
-        val now = LocalDateTime.now()
+        val now = Instant.now()
         val stored = refreshTokenRepository.findByTokenHash(RefreshToken.hash(refreshToken))
             ?: throw InvalidRefreshTokenException()
         if (stored.isExpired(now)) {
@@ -250,7 +250,7 @@ class AuthService(
      * @return 삭제한 토큰의 수
      */
     @Transactional(propagation = Propagation.NOT_SUPPORTED)
-    fun deleteExpiredRefreshTokens(now: LocalDateTime = LocalDateTime.now()): Long =
+    fun deleteExpiredRefreshTokens(now: Instant = Instant.now()): Long =
         chunkedDeleter.deleteAll("refresh-tokens") { limit -> refreshTokenRepository.deleteExpiredChunk(now, limit) }
 
     /**
@@ -260,7 +260,7 @@ class AuthService(
     private fun issueTokens(
         memberId: Long,
         familyId: String = UUID.randomUUID().toString(),
-        now: LocalDateTime = LocalDateTime.now(),
+        now: Instant = Instant.now(),
     ): AuthTokens {
         val refreshToken = UUID.randomUUID().toString()
         refreshTokenRepository.save(
