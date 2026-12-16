@@ -420,6 +420,34 @@ class DubbingJobApiTest {
     }
 
     @Test
+    fun `점검은 오래 걸린 시도가 실패한 뒤에 다시 시도하려고 기다리는 작업의 메시지를 다시 보내지 않는다`() {
+        whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "503"))
+        val jobId = createJobId("""{"text":"오래 걸린 시도 뒤의 재시도 대기","presetVoice":"SEOHYEON"}""")
+        passTimeSinceCreated(jobId, "40 seconds")
+        worker.onJobMessage(jobId.toString(), false)
+        // 방금 실패한 시도가 30초 걸린 상황을 만든다. 시도를 시작한 시각은 PENDING의 기준(20초)보다 오래됐다.
+        // 다음 시도 시각은 아직 오지 않았다. 대기 큐로 갈 메시지가 보낼 편지함에 있다.
+        jdbcTemplate.update("update dubbing_jobs set started_at = started_at - interval '30 seconds' where id = ?", jobId)
+
+        worker.checkStuckJobs()
+
+        verify(messagePublisher, never()).publish(any(), any())
+    }
+
+    @Test
+    fun `점검은 다음 시도 시각이 지난 뒤에도 멈춰 있는 작업의 메시지를 다시 보낸다`() {
+        whenever(ttsClient.synthesize(any(), any(), any())).thenThrow(TtsException(TtsErrorType.TEMPORARY, "503"))
+        val jobId = createJobId("""{"text":"대기 큐의 메시지가 사라짐","presetVoice":"SEOHYEON"}""")
+        worker.onJobMessage(jobId.toString(), false)
+        // 대기 큐의 메시지가 사라진 상황을 만든다. 다음 시도 시각이 30초 전에 지났는데 작업은 PENDING이다.
+        jdbcTemplate.update("update dubbing_jobs set next_attempt_at = next_attempt_at - interval '40 seconds' where id = ?", jobId)
+
+        worker.checkStuckJobs()
+
+        verify(messagePublisher).publish(DubbingQueueConfig.DUBBING_JOB_QUEUE, jobId.toString())
+    }
+
+    @Test
     fun `점검은 오래 멈춘 PROCESSING 작업의 메시지를 다시 보내고 받는 쪽이 이어받는다`() {
         // 기한이 PROCESSING의 기준(5분)보다 긴 설정에서만 생기는 경우다.
         // 기본값에서는 기한이 2분이라서 5분 동안 멈춘 작업은 이미 기한을 넘었다 (아래 "기한"의 테스트).

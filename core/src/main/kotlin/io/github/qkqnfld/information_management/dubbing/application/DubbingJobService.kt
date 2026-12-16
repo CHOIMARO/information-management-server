@@ -137,6 +137,7 @@ class DubbingJobService(
      *
      * 기준 시간은 둘이고 제약이 다르다.
      * - PENDING (pending-idle-seconds): 짧게 잡는다. 큐에서 기다리는 작업에 메시지를 한 번 더 보내도 받는 쪽이 버린다.
+     *   다시 시도하려고 기다리는 작업은 다음 시도 시각부터 잰다. 그 시각 전에는 메시지가 대기 큐에 있다.
      * - PROCESSING (stale-after-minutes): 시도 한 번의 최대 시간보다 길게 잡는다. 짧으면 같은 작업을 두 번 합성한다.
      *
      * 기한이 지난 작업은 찾지 않는다. 그 작업은 failExpiredJobs가 FAILED로 끝낸다.

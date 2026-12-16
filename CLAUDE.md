@@ -137,6 +137,7 @@ Kotlin + Spring Boot 백엔드 학습 프로젝트. 사용자는 안드로이드
   테스트는 next_attempt_at을 과거로 옮겨서 대기 시간이 지난 상황을 만든다 (DubbingJobApiTest.passRetryDelay).
   멈춘 작업은 점검(DubbingJobWorker.checkStuckJobs)이 찾는다 (마지막 안전망). 점검은 30초마다 DubbingStuckJobScheduler(@Scheduled)가 시작한다.
   PENDING인 채 20초(dubbing.worker.pending-idle-seconds)가 지난 작업은 메시지를 브로커로 바로 다시 보낸다.
+  20초는 "메시지가 도착했어야 하는 시각"부터 잰다. 새 작업은 접수 시각, 다시 시도하려고 기다리는 작업은 다음 시도 시각이다.
   이 기준은 짧게 잡는다 (큐에서 기다리는 작업에 한 번 더 보낸 메시지는 받는 쪽이 버린다. 앱은 60초 동안 상태를 묻는다).
   작업에는 기한이 있다 (dubbing.worker.deadline-seconds, 2분. 접수 시각부터 잰다). 기한이 지난 작업은 새 시도를 시작하지 않고 FAILED로 끝낸다.
   기한은 메시지를 받은 쪽(claim), 실패를 기록하는 쪽(recordFailure. 다음 시도 시각이 기한 뒤이면 바로 끝낸다), 점검(failExpiredJobs)이 확인한다.

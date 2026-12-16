@@ -23,7 +23,10 @@ interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
     /**
      * 점검용. 메시지가 빠져서 오래 멈춘 작업의 id를 오래된 것부터 찾는다 (메시지 큐 실습 4단계).
      * 대상은 아직 기한이 지나지 않은 작업 가운데 다음 둘이다.
-     * - PENDING인 채로 오래 아무 일도 없던 작업. 마지막 활동은 마지막 시도를 시작한 시각이다 (시도한 적이 없으면 접수 시각).
+     * - PENDING인 채로 오래 아무 일도 없던 작업. 시간을 재기 시작하는 시각은 "메시지가 도착했어야 하는 시각"이다.
+     *   새 작업은 접수 시각이다. 다시 시도하려고 기다리는 작업은 다음 시도 시각이다 (next_attempt_at).
+     *   마지막 시도를 시작한 시각으로 재면 안 된다. 그 시도가 오래 걸렸으면, 대기 큐에서 기다리는 작업을 멈춘 작업으로 본다.
+     *   다음 시도 시각이 없는 옛 행만 마지막 시도를 시작한 시각으로 잰다.
      * - 처리 도중 서버가 멈춰 PROCESSING에 오래 남은 작업.
      *
      * 기한이 지난 작업은 찾지 않는다. 그 작업은 새 시도를 시작하지 않으므로 메시지를 다시 보낼 이유가 없다.
@@ -36,7 +39,7 @@ interface DubbingJobRepository : JpaRepository<DubbingJob, Long> {
         value = """
             select id from dubbing_jobs
             where created_at > :expiredBefore
-              and ((status = 'PENDING' and coalesce(started_at, created_at) <= :pendingIdleBefore)
+              and ((status = 'PENDING' and coalesce(next_attempt_at, started_at, created_at) <= :pendingIdleBefore)
                 or (status = 'PROCESSING' and started_at < :staleBefore))
             order by id
             limit :limit
